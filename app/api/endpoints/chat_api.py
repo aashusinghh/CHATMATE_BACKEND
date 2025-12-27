@@ -5,6 +5,9 @@ from dotenv import load_dotenv
 import os
 load_dotenv()
 
+from app.schemas.chat_schema import ChatRequest, ChatResponse
+
+
 
 chat_router = APIRouter()
 
@@ -12,8 +15,7 @@ chat_router = APIRouter()
 def chat_test():
     return {"message": "Chat endpoint working!"}
 
-class ResponseS(BaseModel):
-    query:str = Field(..., description="Query of person")
+
     
 # print(os.environ.get("GROQ_API_KEY"))
 
@@ -23,10 +25,13 @@ llm = ChatOpenAI(
     base_url="https://api.groq.com/openai/v1",
 )
 
+    
 @chat_router.post("/chat/generate")
-def generate_response( req:ResponseS):
+def generate_response( req:ChatRequest):
     # print(id)
     # print(req)
     res = llm.invoke(req.query)
-    return res
+    # print(res)
+    return res 
+    # return ChatResponse({"response": res})
 

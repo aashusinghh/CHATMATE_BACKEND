@@ -1,5 +1,5 @@
 from fastapi import APIRouter
-from .endpoints.chat import chat_router
+from .endpoints.chat_api import chat_router
 
 api_router = APIRouter()
 api_router.include_router(chat_router, tags=["chat"])
