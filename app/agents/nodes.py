@@ -8,7 +8,7 @@ from app.services.llm_services import openai_llm
 
 
 logger = logging.getLogger(__name__)
-def generate_response(state:ChatState ):
+async def generate_response(state:ChatState ):
     
     # SYSTEM_PROMPT = 
     message = [
@@ -17,7 +17,7 @@ def generate_response(state:ChatState ):
         HumanMessage(content=state["user_query"])
     ]
     try:
-        res = openai_llm.invoke(message)
+        res = await openai_llm.ainvoke(message)
         ai_msg = AIMessage(content=res.content)
         return {
             "llm_response": res.content,
