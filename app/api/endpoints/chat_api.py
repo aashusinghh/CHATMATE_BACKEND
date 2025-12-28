@@ -1,37 +1,39 @@
 from fastapi import APIRouter
 from pydantic import BaseModel, Field
-from langchain_openai import ChatOpenAI
-from dotenv import load_dotenv
-import os
-load_dotenv()
 
+from app.services.llm_services import openai_llm
+from app.agents.graphs import build_graph
 from app.schemas.chat_schema import ChatRequest, ChatResponse
-
+from app.utils.prompts import PROMPTS
 
 
 chat_router = APIRouter()
+workflow = build_graph() 
+
 
 @chat_router.get("/chat/test")
 def chat_test():
     return {"message": "Chat endpoint working!"}
 
-
-    
 # print(os.environ.get("GROQ_API_KEY"))
-
-llm = ChatOpenAI(
-    model="llama-3.1-8b-instant",
-    api_key=os.environ.get("GROQ_API_KEY"),
-    base_url="https://api.groq.com/openai/v1",
-)
 
     
 @chat_router.post("/chat/generate")
 def generate_response( req:ChatRequest):
     # print(id)
     # print(req)
-    res = llm.invoke(req.query)
-    # print(res)
-    return res 
-    # return ChatResponse({"response": res})
+    # req.mode 
+    initial_state = {
+        "mode":"General",
+        "user_query": req.query,
+        "user_id": req.user_id,
+        "messages":[req.query],
+        "system_prompt": PROMPTS[req.mode]
+    }
+    try:
+        res = workflow.invoke(initial_state)
+    except Exception as e :
+        print(e)
+    print(res)
+    return res["messages"]
 
