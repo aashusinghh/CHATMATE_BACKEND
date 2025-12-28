@@ -13,6 +13,7 @@ def generate_response(state:ChatState ):
     # SYSTEM_PROMPT = 
     message = [
         SystemMessage(content=state["system_prompt"]),
+        *state["messages"],
         HumanMessage(content=state["user_query"])
     ]
     try:
