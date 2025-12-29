@@ -3,9 +3,12 @@ from fastapi.responses import JSONResponse
 from langchain_core.messages import HumanMessage, AIMessage
 
 from app.agents.graphs import build_graph
-from app.schemas.chat_schema import ChatRequest, ChatResponse
+from app.schemas.chat_schema import ChatRequest, NewChat
 from app.utils.prompts import PROMPTS
+from app.db.supabase import get_supabase
+
 import logging
+import uuid
 
 chat_router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -17,17 +20,23 @@ def chat_test():
 
 @chat_router.post("/chat/generate")
 async def generate_response( req:ChatRequest):
-
-    initial_state = {
-        "mode": req.mode,
-        "user_query": req.query,
-        "user_id": req.user_id,
-        "messages":[HumanMessage(content=req.query)],
-        "system_prompt": PROMPTS[req.mode],
-        "llm_response":None
-    }
+    supabase = get_supabase()
     try:
-        config1 = {"configurable": {"thread_id": initial_state["user_id"]}}
+        user_with_convo = supabase.table("conversations").select("user_id", "conversation_id", "mode").eq("user_id", req.user_id).eq("conversation_id", req.conversation_id).execute()
+        print(user_with_convo)
+        if len(user_with_convo.data)==0:
+            return JSONResponse(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, content={"data": "wrong conversation id"})
+    
+        initial_state = {
+            "mode": req.mode,
+            "user_query": req.query,
+            "user_id": req.user_id,
+            "messages":[HumanMessage(content=req.query)],
+            "system_prompt": PROMPTS[req.mode],
+            "llm_response":None
+        }
+    
+        config1 = {"configurable": {"thread_id": req.conversation_id}}
         workflow = await build_graph()
         res = await workflow.ainvoke(initial_state, config=config1)
         llm_res = res.get("llm_response", "")
@@ -35,13 +44,13 @@ async def generate_response( req:ChatRequest):
         return JSONResponse(status_code=200, content={"messages": llm_res})
     except Exception as e :
         logger.exception(e)
-        return {}
+        return JSONResponse(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, content={"error": str(e)})
 
-@chat_router.get("/conversations/{user_id}")
-async def get_conversation(user_id:str):
+@chat_router.get("/conversations/{conversation_id}")
+async def get_conversation(conversation_id:str):
     
     try:
-        config = {"configurable": {"thread_id": user_id}}
+        config = {"configurable": {"thread_id": conversation_id}}
         workflow = await build_graph()
         print("getting state")
         state = await workflow.aget_state(config)
@@ -64,3 +73,71 @@ async def get_conversation(user_id:str):
             detail="Failed to fetch conversation"
         )
 
+
+@chat_router.post("/chat/start")
+async def create_new_chat(newchat:NewChat):
+    
+    conversation_id = str(uuid.uuid4())
+    supabase = get_supabase()
+    if not supabase:
+        raise HTTPException(status_code=503, detail="Database not connected")
+    data = {
+        "conversation_id": conversation_id,
+        "user_id": newchat.user_id,
+        "mode": newchat.mode
+    }
+    try:
+        print("saving", data)
+        print(supabase)
+        res = (supabase.table("conversations").insert(data).execute())
+        print(res.data)
+        
+        initial_state = {
+            "mode": newchat.mode,
+            "user_query":"User is starting chat. Give short into according to role.",
+            "user_id": newchat.user_id,
+            "messages":[HumanMessage(content="User is starting chat. Give short into according to role.")],
+            "system_prompt": PROMPTS[newchat.mode],
+            "llm_response":None
+        }
+        # print
+        config = {"configurable": {"thread_id":conversation_id}}
+        workflow = await build_graph()
+        res = await workflow.ainvoke(initial_state, config=config)
+        raw_messages = res.get("messages", [])
+
+        result_messages = []
+        for msg in raw_messages:
+            role = "user" if isinstance(msg, HumanMessage) else "assistant"
+            result_messages.append({
+                "role": role,
+                "content": msg.content
+            })
+        data["messages"] = result_messages
+        return JSONResponse(status_code=200, content={"data": data})
+    except Exception as e:
+        print(str(e))
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to start conversation"
+        )
+    
+@chat_router.get("/chat/{user_id}")
+def fetch_all_conversations(user_id: str):
+    supabase = get_supabase()
+    if not supabase:
+        return None
+    try:
+        res = supabase.table("conversations").select("conversation_id, mode, created_at").eq("user_id", user_id).execute()
+        print(res)
+    
+        return JSONResponse(status_code=200, content={"data": res.data})
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to get conversations"
+        )
+
+    
+    
+    
