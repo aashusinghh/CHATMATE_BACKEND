@@ -29,7 +29,6 @@ async def generate_response( req:ChatRequest):
     
         initial_state = {
             "mode": req.mode,
-            "user_query": req.query,
             "user_id": req.user_id,
             "messages":[HumanMessage(content=req.query)],
             "system_prompt": PROMPTS[req.mode],
@@ -52,9 +51,9 @@ async def get_conversation(conversation_id:str):
     try:
         config = {"configurable": {"thread_id": conversation_id}}
         workflow = await build_graph()
-        print("getting state")
+        # print("getting state")
         state = await workflow.aget_state(config)
-        print(state)
+        # print(state)
         messages = state.values.get("messages", [])
         
         result = []
@@ -87,16 +86,15 @@ async def create_new_chat(newchat:NewChat):
         "mode": newchat.mode
     }
     try:
-        print("saving", data)
+        # print("saving", data)
         print(supabase)
         res = (supabase.table("conversations").insert(data).execute())
-        print(res.data)
+        # print(res.data)
         
         initial_state = {
             "mode": newchat.mode,
-            "user_query":"User is starting chat. Give short into according to role.",
             "user_id": newchat.user_id,
-            "messages":[HumanMessage(content="User is starting chat. Give short into according to role.")],
+            "messages":[HumanMessage(content="User is starting the chat. Give a short introduction in your role.")],
             "system_prompt": PROMPTS[newchat.mode],
             "llm_response":None
         }

@@ -24,10 +24,8 @@ from app.agents.state import ChatState
 from app.agents.nodes import generate_response
 import os
 
-# graphs.py
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 
-# graphs.py
 import os
 from langgraph.graph import StateGraph, START, END
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver

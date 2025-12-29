@@ -12,7 +12,6 @@ class QueryState(TypedDict):
 class ChatState(TypedDict):
     user_id: str
     mode: str 
-    user_query:str
     messages: Annotated[list[BaseMessage], add_messages]
     system_prompt: str
     llm_response: Optional[str]

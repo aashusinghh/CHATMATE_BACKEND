@@ -6,16 +6,19 @@ from app.agents.state import ChatState
 
 from app.services.llm_services import openai_llm
 
+MAX_HISTORY = 3
+SUMMARY_TRIGGER = 8
 
 logger = logging.getLogger(__name__)
+MAX_HISTORY = 8
+
 async def generate_response(state:ChatState ):
     
-    # SYSTEM_PROMPT = 
     message = [
         SystemMessage(content=state["system_prompt"]),
-        *state["messages"],
-        HumanMessage(content=state["user_query"])
+        *state["messages"][-MAX_HISTORY:]
     ]
+
     try:
         res = await openai_llm.ainvoke(message)
         ai_msg = AIMessage(content=res.content)
