@@ -38,7 +38,7 @@ async def generate_response( req:ChatRequest):
     
         config1 = {"configurable": {"thread_id": req.conversation_id}}
         workflow = await build_graph()
-        res = await workflow.invoke(initial_state, config=config1)
+        res = await workflow.ainvoke(initial_state, config=config1)
         llm_res = res.get("llm_response", "")
        
         return JSONResponse(status_code=200, content={"messages": llm_res})

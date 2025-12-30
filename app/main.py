@@ -8,17 +8,32 @@ from dotenv import load_dotenv
 import os
 
 from app.agents.graphs import build_graph
-from app.agents.graphs import build_graph, _checkpointer_cm
+from app.agents.graphs import build_graph
 load_dotenv()
+
+from app.agents.graphs import build_graph, close_graph
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    await build_graph()   # ✅ build once
+    # 🔥 Startup
+    await build_graph()
     yield
-    if _checkpointer_cm:
-        await _checkpointer_cm.__aexit__(None, None, None)
+    # 🔥 Shutdown
+    await close_graph()
+    
+    
+# @asynccontextmanager
+# async def lifespan(app: FastAPI):
+#     await build_graph()   # ✅ build once
+#     yield
+#     if _checkpointer_cm:
+#         await _checkpointer_cm.__aexit__(None, None, None)
 
 app = FastAPI(lifespan=lifespan)
+# app = FastAPI()
+
+
 
 origins = [
   os.environ.get("DEV_ORIGIN"),
