@@ -13,6 +13,7 @@ import uuid
 chat_router = APIRouter()
 logger = logging.getLogger(__name__)
 
+
 @chat_router.get("/chat/test")
 def chat_test():
     return {"message": "Chat endpoint working!"}
@@ -23,7 +24,7 @@ async def generate_response( req:ChatRequest):
     supabase = get_supabase()
     try:
         user_with_convo = supabase.table("conversations").select("user_id", "conversation_id", "mode").eq("user_id", req.user_id).eq("conversation_id", req.conversation_id).execute()
-        print(user_with_convo)
+        # print(user_with_convo)
         if len(user_with_convo.data)==0:
             return JSONResponse(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, content={"data": "wrong conversation id"})
     
@@ -37,7 +38,7 @@ async def generate_response( req:ChatRequest):
     
         config1 = {"configurable": {"thread_id": req.conversation_id}}
         workflow = await build_graph()
-        res = await workflow.ainvoke(initial_state, config=config1)
+        res = await workflow.invoke(initial_state, config=config1)
         llm_res = res.get("llm_response", "")
        
         return JSONResponse(status_code=200, content={"messages": llm_res})
@@ -105,7 +106,7 @@ async def create_new_chat(newchat:NewChat):
         "mode": newchat.mode
     }
     try:
-        print(supabase)
+        # print(supabase)
         res = (supabase.table("conversations").insert(data).execute())
         
         
@@ -119,7 +120,7 @@ async def create_new_chat(newchat:NewChat):
         # print
         config = {"configurable": {"thread_id":conversation_id}}
         workflow = await build_graph()
-        res = await workflow.ainvoke(initial_state, config=config)
+        res =  await workflow.ainvoke(initial_state, config=config)
         raw_messages = res.get("messages", [])
 
         result_messages = []
@@ -145,7 +146,7 @@ def fetch_all_conversations(user_id: str):
         return None
     try:
         res = supabase.table("conversations").select("conversation_id, mode, created_at").eq("user_id", user_id).execute()
-        print(res)
+        # print(res)
     
         return JSONResponse(status_code=200, content={"data": res.data})
     except Exception as e:
