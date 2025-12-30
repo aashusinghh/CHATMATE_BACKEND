@@ -8,7 +8,6 @@ class QueryState(TypedDict):
     messages: Annotated[List[str], operator.add]
     
     
-    
 class ChatState(TypedDict):
     user_id: str
     mode: str 

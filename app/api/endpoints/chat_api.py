@@ -67,11 +67,30 @@ async def get_conversation(conversation_id:str):
         return JSONResponse(status_code=200, content={"messages": result})
     
     except Exception as e:
+        logger.exception(e)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Failed to fetch conversation"
         )
 
+@chat_router.delete("/conversations/{conversation_id}")
+async def delete_conversation(conversation_id:str):
+    try:
+        supabase = get_supabase()
+        res = supabase.table("conversations").delete().eq("conversation_id", conversation_id).execute()
+        if len(res.data) == 0:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="No conversation exist with given conversation id"
+            )
+        return JSONResponse(status_code=200, content={"data": res.data})
+    except Exception as e:
+        logger.exception(e)
+        raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=str(e)
+            )
+        
 
 @chat_router.post("/chat/start")
 async def create_new_chat(newchat:NewChat):
@@ -86,10 +105,9 @@ async def create_new_chat(newchat:NewChat):
         "mode": newchat.mode
     }
     try:
-        # print("saving", data)
         print(supabase)
         res = (supabase.table("conversations").insert(data).execute())
-        # print(res.data)
+        
         
         initial_state = {
             "mode": newchat.mode,
@@ -114,7 +132,7 @@ async def create_new_chat(newchat:NewChat):
         data["messages"] = result_messages
         return JSONResponse(status_code=200, content={"data": data})
     except Exception as e:
-        print(str(e))
+        logger.exception(e)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Failed to start conversation"
@@ -131,11 +149,12 @@ def fetch_all_conversations(user_id: str):
     
         return JSONResponse(status_code=200, content={"data": res.data})
     except Exception as e:
+        logger.exception(e)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Failed to get conversations"
         )
 
-    
+
     
     

@@ -48,13 +48,14 @@ async def build_graph():
     graph.add_edge("generate_response", END)
 
     db_url = os.environ.get("POSTGRES_URL")
-
+    
     # async context manager
     _checkpointer_cm = AsyncPostgresSaver.from_conn_string(db_url)
 
     # manually enter it
     _checkpointer = await _checkpointer_cm.__aenter__()
     await _checkpointer.setup()
+    
     _workflow = graph.compile(checkpointer=_checkpointer)
     print("Graph compiled with async Postgres checkpointer")
 
