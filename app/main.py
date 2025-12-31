@@ -16,29 +16,28 @@ from app.agents.graphs import build_graph, close_graph
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # 🔥 Startup
     await build_graph()
     yield
-    # 🔥 Shutdown
     await close_graph()
     
-    
-# @asynccontextmanager
-# async def lifespan(app: FastAPI):
-#     await build_graph()   # ✅ build once
-#     yield
-#     if _checkpointer_cm:
-#         await _checkpointer_cm.__aexit__(None, None, None)
 
 app = FastAPI(lifespan=lifespan)
-# app = FastAPI()
 
 
+origins = []
 
-origins = [
-  os.environ.get("DEV_ORIGIN"),
-  os.environ.get("PROD_ORIGIN")
-]
+dev_origin = os.environ.get("DEV_ORIGIN")
+prod_origin = os.environ.get("PROD_ORIGIN")
+
+if dev_origin:
+    origins.append(dev_origin)
+if prod_origin:
+    origins.append(prod_origin)
+
+if not origins:
+    origins = ["http://localhost:3000", "http://localhost:5173"]
+
+print("CORS Origins:", origins)
 
 app.add_middleware(
     CORSMiddleware,
