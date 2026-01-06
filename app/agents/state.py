@@ -14,6 +14,7 @@ class ChatState(TypedDict):
     messages: Annotated[list[BaseMessage], add_messages]
     system_prompt: str
     llm_response: Optional[str]
+    conversation_id: Optional[str]
     
     
     

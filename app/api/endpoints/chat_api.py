@@ -1,14 +1,27 @@
-from fastapi import APIRouter,HTTPException, status
+from fastapi import APIRouter,HTTPException, status, UploadFile
 from fastapi.responses import JSONResponse
 from langchain_core.messages import HumanMessage, AIMessage
+from dotenv import load_dotenv
+from langchain_community.document_loaders import PyPDFLoader
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+from langchain_huggingface.embeddings import HuggingFaceEmbeddings
+from langchain_postgres import PGVector
+from uuid import UUID
 
 from app.agents.graphs import build_graph
 from app.schemas.chat_schema import ChatRequest, NewChat
 from app.utils.prompts import PROMPTS
+from app.utils.welcome_message import WELCOME_MESSAGES
 from app.db.supabase import get_supabase
 
 import logging
 import uuid
+import time
+import tempfile
+import os
+
+
+load_dotenv()
 
 chat_router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -33,7 +46,8 @@ async def generate_response( req:ChatRequest):
             "user_id": req.user_id,
             "messages":[HumanMessage(content=req.query)],
             "system_prompt": PROMPTS[req.mode],
-            "llm_response":None
+            "llm_response":None,
+            "conversation_id": req.conversation_id
         }
     
         config1 = {"configurable": {"thread_id": req.conversation_id}}
@@ -108,29 +122,16 @@ async def create_new_chat(newchat:NewChat):
     try:
         # print(supabase)
         res = (supabase.table("conversations").insert(data).execute())
-        
-        
-        initial_state = {
-            "mode": newchat.mode,
-            "user_id": newchat.user_id,
-            "messages":[HumanMessage(content="User is starting the chat. Give a short introduction in your role.")],
-            "system_prompt": PROMPTS[newchat.mode],
-            "llm_response":None
-        }
-        # print
-        config = {"configurable": {"thread_id":conversation_id}}
-        workflow = await build_graph()
-        res =  await workflow.ainvoke(initial_state, config=config)
-        raw_messages = res.get("messages", [])
-
-        result_messages = []
-        for msg in raw_messages:
-            role = "user" if isinstance(msg, HumanMessage) else "assistant"
-            result_messages.append({
-                "role": role,
-                "content": msg.content
-            })
-        data["messages"] = result_messages
+        welcome_message = WELCOME_MESSAGES.get(
+                newchat.mode, 
+            "Hello! How can I help you today?"
+        )
+        data["messages"] = [
+                {
+                "role": "assistant",
+                "content": welcome_message,
+                }
+            ]
         return JSONResponse(status_code=200, content={"data": data})
     except Exception as e:
         logger.exception(e)
@@ -156,6 +157,42 @@ def fetch_all_conversations(user_id: str):
             detail="Failed to get conversations"
         )
 
+
+@chat_router.post("/chat/upload/{conversation_id}")
+async def create_upload_file(conversation_id:UUID, file: UploadFile):
+    # print(file)
+    
+    try:
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp:
+            tmp.write(await file.read())
+            path = tmp.name
+
+        loader = PyPDFLoader(path)
+        docs = loader.load()
+        # print(docs)
+        
+        splitter = RecursiveCharacterTextSplitter(chunk_size=800, chunk_overlap=200, separators=["\n\n", "\n", " ", ""])
+        
+        doc_chunks = splitter.split_documents(docs)
+        
+        embeddings = HuggingFaceEmbeddings(
+            model_name="sentence-transformers/all-MiniLM-l6-v2",
+        )
+        vector_store = PGVector(
+            embeddings=embeddings,
+            collection_name=str(conversation_id),
+            connection=os.environ.get("POSTGRES_URL")
+        )
+        vector_store.add_documents(documents=doc_chunks)
+        
+        return JSONResponse(status_code=200, content={"message": "File ingested successfully"})
+    except Exception as e:
+        logger.exception("Problem in ingesting File")
+        logger.exception(e)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Problem in ingesting File"
+        )
 
     
     

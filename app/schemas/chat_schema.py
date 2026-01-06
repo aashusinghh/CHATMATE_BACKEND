@@ -11,7 +11,7 @@ class ChatRequest(BaseModel):
     @classmethod
     def check_mode(cls, value):
         print(value)
-        allowed_mode = {"doctor", "programmer", "general", "writer"}
+        allowed_mode = {"doctor", "programmer", "general", "writer","rag"}
         if value not in allowed_mode:
             raise ValueError("Wrong mode")
         return value
@@ -29,7 +29,7 @@ class NewChat(BaseModel):
     @field_validator("mode")
     @classmethod
     def check_mode(cls, value):
-        allowed_mode = {"doctor", "programmer", "general", "writer"}
+        allowed_mode = {"doctor", "programmer", "general", "writer", "rag"}
         if value not in allowed_mode:
             raise ValueError("Wrong mode")
         return value
