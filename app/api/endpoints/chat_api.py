@@ -93,11 +93,24 @@ async def delete_conversation(conversation_id:str):
     try:
         supabase = get_supabase()
         res = supabase.table("conversations").delete().eq("conversation_id", conversation_id).execute()
+        
+        
         if len(res.data) == 0:
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail="No conversation exist with given conversation id"
             )
+        embeddings = HuggingFaceEmbeddings(
+            model_name="sentence-transformers/all-MiniLM-l6-v2",
+        )
+        vector_store = PGVector(
+            embeddings=embeddings,
+            collection_name=str(conversation_id),
+            connection=os.environ.get("POSTGRES_URL")
+        )
+        vector_store.delete_collection()
+        
+        
         return JSONResponse(status_code=200, content={"data": res.data})
     except Exception as e:
         logger.exception(e)
@@ -161,12 +174,28 @@ def fetch_all_conversations(user_id: str):
 @chat_router.post("/chat/upload/{conversation_id}")
 async def create_upload_file(conversation_id:UUID, file: UploadFile):
     # print(file)
+    supabase = get_supabase()
+    user_with_convo = supabase.table("conversations").select("user_id", "conversation_id", "mode").eq("conversation_id",conversation_id).execute()
+        # print(user_with_convo)
+    if len(user_with_convo.data)==0:
+        return JSONResponse(status_code=status.HTTP_400_BAD_REQUEST, content={"wrong conversation id"})
     
     try:
         with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp:
             tmp.write(await file.read())
             path = tmp.name
+        
 
+        file_size = os.stat(path=path)
+        file_size_mb = file_size.st_size/(1024* 1024)
+        # print(file_size.st_size/(1024))
+        # print()
+        if(file_size_mb >100):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="File size greater than 100 MB not allowed"
+            )
+        # return
         loader = PyPDFLoader(path)
         docs = loader.load()
         # print(docs)
