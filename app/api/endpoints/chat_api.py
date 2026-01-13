@@ -100,15 +100,18 @@ async def delete_conversation(conversation_id:str):
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail="No conversation exist with given conversation id"
             )
-        embeddings = HuggingFaceEmbeddings(
-            model_name="sentence-transformers/all-MiniLM-l6-v2",
-        )
-        vector_store = PGVector(
-            embeddings=embeddings,
-            collection_name=str(conversation_id),
-            connection=os.environ.get("POSTGRES_URL")
-        )
-        vector_store.delete_collection()
+        # print(res.data)
+        if(res.data[0]["mode"] == 'rag'):
+            # print("rag")
+            embeddings = HuggingFaceEmbeddings(
+                model_name="sentence-transformers/all-MiniLM-l6-v2",
+            )   
+            vector_store = PGVector(
+                embeddings=embeddings,
+                collection_name=str(conversation_id),
+                connection=os.environ.get("POSTGRES_URL")
+            )
+            vector_store.delete_collection()
         
         
         return JSONResponse(status_code=200, content={"data": res.data})
