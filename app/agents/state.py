@@ -15,6 +15,8 @@ class ChatState(TypedDict):
     system_prompt: str
     llm_response: Optional[str]
     conversation_id: Optional[str]
+    reason_response_a: Optional[str]
+    reason_response_b: Optional[str]
     
     
     

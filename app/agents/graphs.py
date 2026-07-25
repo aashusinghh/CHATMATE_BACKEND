@@ -8,7 +8,7 @@ import os
 import psycopg
 
 from app.agents.state import ChatState
-from app.agents.nodes import generate_response, search_chat_response, medical_chat_response, writer_chat_response, programmer_chat_response, route_mode, route_to_mode, rag_chat_response
+from app.agents.nodes import generate_response, search_chat_response, medical_chat_response, writer_chat_response, programmer_chat_response, route_mode, route_to_mode, rag_chat_response, reason_llm_a_node, reason_llm_b_node, reason_synthesizer_node
 
 load_dotenv()
 
@@ -48,6 +48,9 @@ async def build_graph():
     graph.add_node("search_node", search_chat_response)
     graph.add_node("router_node", route_mode)
     graph.add_node("tools", tool_node)
+    graph.add_node("reason_llm_a_node", reason_llm_a_node)
+    graph.add_node("reason_llm_b_node", reason_llm_b_node)
+    graph.add_node("reason_synthesizer_node", reason_synthesizer_node)
 
     
     graph.add_edge(START, "router_node")
@@ -58,7 +61,9 @@ async def build_graph():
     graph.add_edge("rag_node", END)
     graph.add_conditional_edges("search_node", tools_condition)
     graph.add_edge("tools", "search_node")
-    
+    graph.add_edge("reason_llm_a_node", "reason_llm_b_node")
+    graph.add_edge("reason_llm_b_node", "reason_synthesizer_node")
+    graph.add_edge("reason_synthesizer_node", END)
 
     db_url = os.environ["POSTGRES_URL"]
 

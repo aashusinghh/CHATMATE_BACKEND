@@ -51,5 +51,16 @@ WELCOME_MESSAGES = {
         I'm here to help with a wide range of tasks including answering questions, writing, analysis, problem-solving, and creative projects.
 
         What can I help you with today?
-    """)
+    """),
+
+    "reason": dedent("""
+        Hello! Welcome to Reasoning Mode.
+
+        Here's how it works:
+        - **Model A** (Llama 3.3 70B) will independently answer your question.
+        - **Model B** (Gemma 2 9B) will independently answer the same question.
+        - A **Synthesizer** will then compare both responses and produce a single, balanced final answer for you.
+
+        Ask me anything and see how two different AI models approach the same problem!
+    """),
 }
