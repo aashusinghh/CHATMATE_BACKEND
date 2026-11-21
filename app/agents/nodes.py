@@ -14,7 +14,6 @@ load_dotenv()
 import logging
 
 from app.agents.state import ChatState
-
 from app.services.llm_services import openai_search_llm, medical_llm, programmer_llm, writter_llm, reason_llm_a, reason_llm_b, reason_synthesizer_llm
 
 
@@ -162,48 +161,6 @@ def route_to_mode(state: ChatState) -> str:
     
 async def route_mode(state: ChatState):
     return state
-
-
-async def rag_chat_response(state:ChatState):
-    
-    message = [
-        SystemMessage(content=state["system_prompt"]),
-        *state["messages"][-MAX_HISTORY:]
-    ]
-    
-    user_query = message[-1]
-    embeddings = HuggingFaceEmbeddings(
-            model_name="sentence-transformers/all-MiniLM-l6-v2",
-        )
-    vector_store = PGVector(
-        embeddings=embeddings,
-        collection_name=state["conversation_id"],
-        connection=os.environ.get("POSTGRES_URL")
-    )
-    print(str(user_query))
-    try:
-        vector_res = vector_store.similarity_search(str(user_query), k= 4)
-        
-        prompt = ChatPromptTemplate.from_messages([ ("system", state["system_prompt"]),("human", 
-                    """ CONTEXT: {context} 
-                    QUESTION:
-                    {question}
-                    """)])
-        rag_message = prompt.format_messages(context=vector_res,question=user_query )
-        res = await medical_llm.ainvoke(rag_message)
-        print(res)
-        ai_msg = AIMessage(content=res.content)
-        return {
-            "llm_response": res.content,
-            "messages": [res]
-        }
-    except Exception as e:
-        logger.exception("LLM invocation failed")
-        return {
-            "llm_response": "Sorry, I couldn't process your request right now.",
-            "messages": []
-        }
-    pass
     
 
 

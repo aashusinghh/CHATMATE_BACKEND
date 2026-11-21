@@ -1,5 +1,5 @@
 from fastapi import APIRouter, HTTPException, status, UploadFile, Depends
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from langchain_core.messages import HumanMessage, AIMessage
 from dotenv import load_dotenv
 from langchain_community.document_loaders import PyPDFLoader
@@ -19,6 +19,8 @@ import uuid
 import time
 import tempfile
 import os
+import json
+import asyncio
 
 
 load_dotenv()
@@ -67,6 +69,7 @@ async def generate_response(
             "system_prompt": PROMPTS[req.mode],
             "llm_response": None,
             "conversation_id": req.conversation_id,
+            "doc_filter": req.doc_filter,
         }
 
         config1 = {"configurable": {"thread_id": req.conversation_id}}
@@ -81,6 +84,169 @@ async def generate_response(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             content={"error": str(e)},
         )
+
+
+@chat_router.post("/chat/stream")
+async def stream_response(
+    req: ChatRequest,
+    current_user: dict = Depends(get_current_user),
+):
+    """SSE endpoint that streams LLM tokens in real-time."""
+
+    if req.user_id != current_user.get("sub"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Not authorised to send messages as another user",
+        )
+
+    supabase = get_supabase()
+    try:
+        user_with_convo = (
+            supabase.table("conversations")
+            .select("user_id", "conversation_id", "mode")
+            .eq("user_id", req.user_id)
+            .eq("conversation_id", req.conversation_id)
+            .execute()
+        )
+
+        if len(user_with_convo.data) == 0:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="wrong conversation id",
+            )
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.exception(e)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=str(e),
+        )
+
+    initial_state = {
+        "mode": req.mode,
+        "user_id": req.user_id,
+        "messages": [HumanMessage(content=req.query)],
+        "system_prompt": PROMPTS[req.mode],
+        "llm_response": None,
+        "conversation_id": req.conversation_id,
+        "doc_filter": req.doc_filter,
+    }
+    config1 = {"configurable": {"thread_id": req.conversation_id}}
+
+    async def event_generator():
+        full_response = ""
+        try:
+            workflow = await build_graph()
+
+            # Determine which nodes produce the final user-facing response.
+            # For 'reason' mode, only stream from the synthesizer node.
+            # For all other modes, stream from any chat model event.
+            is_reason_mode = req.mode == "reason"
+
+            async for event in workflow.astream_events(
+                initial_state, config=config1, version="v2"
+            ):
+                kind = event.get("event", "")
+
+                if req.mode == "rag":
+                    node_name = event.get("metadata", {}).get("langgraph_node", "")
+                    stage_messages = {
+                        "contextualize_query_node": "Contextualizing question from conversation...",
+                        "query_transform_node": "Generating multi-query search variations...",
+                        "hybrid_retrieve_node": "Running dense & sparse hybrid retrieval...",
+                        "rerank_node": "Reranking candidates with cross-encoder...",
+                        "grade_documents_node": "Grading document relevance...",
+                        "rag_generate_node": "Synthesizing answer with verified citations...",
+                        "hallucination_check_node": "Validating groundedness & accuracy...",
+                        "answer_quality_node": "Evaluating response completeness...",
+                    }
+                    if node_name in stage_messages:
+                        sse_stage = json.dumps({"stage": node_name, "message": stage_messages[node_name]})
+                        yield f"event: stage\ndata: {sse_stage}\n\n"
+
+                if kind == "on_chat_model_stream":
+                    chunk = event.get("data", {}).get("chunk", None)
+                    if chunk and hasattr(chunk, "content") and chunk.content:
+                        node_name = event.get("metadata", {}).get(
+                            "langgraph_node", ""
+                        )
+                        # For reason mode, only stream synthesizer tokens
+                        if is_reason_mode and node_name != "reason_synthesizer_node":
+                            continue
+
+                        # For rag mode, only stream from final synthesis node
+                        if req.mode == "rag" and node_name != "rag_generate_node":
+                            continue
+
+                        token = chunk.content
+                        full_response += token
+                        sse_data = json.dumps({"token": token})
+                        yield f"event: token\ndata: {sse_data}\n\n"
+
+            # In RAG mode, extract and send sources event before done
+            if req.mode == "rag":
+                try:
+                    state_snapshot = await workflow.aget_state(config1)
+                    sources = state_snapshot.values.get("rag_sources") or []
+                    if sources:
+                        sse_sources = json.dumps({"sources": sources})
+                        yield f"event: sources\ndata: {sse_sources}\n\n"
+                except Exception as src_err:
+                    logger.warning("Could not extract sources for SSE event: %s", src_err)
+
+            # Send completion event
+            sse_done = json.dumps({"full_response": full_response})
+            yield f"event: done\ndata: {sse_done}\n\n"
+
+            # Persist to checkpointer asynchronously in the background so the
+            # HTTP/SSE response stream finishes immediately without blocking the client.
+            async def persist_checkpointer():
+                try:
+                    await workflow.ainvoke(initial_state, config=config1)
+                except Exception as persist_err:
+                    logger.warning(
+                        "Checkpointer persistence after stream failed: %s",
+                        persist_err,
+                    )
+
+            asyncio.create_task(persist_checkpointer())
+
+        except Exception as e:
+            logger.exception("SSE stream error")
+            sse_err = json.dumps({"error": str(e)})
+            yield f"event: error\ndata: {sse_err}\n\n"
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+@chat_router.get("/chat/documents/{conversation_id}")
+async def list_documents(
+    conversation_id: str,
+    current_user: dict = Depends(get_current_user),
+):
+    """List all documents uploaded to a conversation."""
+    supabase = get_supabase()
+    if not supabase:
+        return JSONResponse(status_code=200, content={"documents": []})
+    try:
+        res = (
+            supabase.table("documents")
+            .select("id, doc_title, file_size_mb, chunk_count, uploaded_at")
+            .eq("conversation_id", conversation_id)
+            .execute()
+        )
+        return JSONResponse(status_code=200, content={"documents": res.data or []})
+    except Exception as e:
+        logger.warning("Could not list documents from registry table: %s", e)
+        return JSONResponse(status_code=200, content={"documents": []})
 
 
 @chat_router.get("/conversations/{conversation_id}")
@@ -134,17 +300,9 @@ async def delete_conversation(
                 detail="No conversation exist with given conversation id",
             )
 
-        if res.data[0]["mode"] == "rag":
-            from langchain_huggingface.embeddings import HuggingFaceEmbeddings
-            embeddings = HuggingFaceEmbeddings(
-                model_name="sentence-transformers/all-MiniLM-l6-v2",
-            )
-            vector_store = PGVector(
-                embeddings=embeddings,
-                collection_name=str(conversation_id),
-                connection=os.environ.get("POSTGRES_URL"),
-            )
-            vector_store.delete_collection()
+        from app.services.retrieval_services import get_vector_store
+        vector_store = get_vector_store(collection_name=str(conversation_id))
+        vector_store.delete_collection()
 
         return JSONResponse(status_code=200, content={"data": res.data})
     except Exception as e:
@@ -256,7 +414,8 @@ async def create_upload_file(
         )
 
     try:
-        with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp:
+        suffix = "." + file.filename.rsplit(".", 1)[-1] if "." in file.filename else ".tmp"
+        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
             tmp.write(await file.read())
             path = tmp.name
 
@@ -268,30 +427,43 @@ async def create_upload_file(
                 detail="File size greater than 100 MB not allowed",
             )
 
-        loader = PyPDFLoader(path)
-        docs = loader.load()
+        from app.services.multimodal_services import load_any_document
+        docs = await load_any_document(file_path=path, doc_title=file.filename)
 
-        splitter = RecursiveCharacterTextSplitter(
-            chunk_size=800,
-            chunk_overlap=200,
-            separators=["\n\n", "\n", " ", ""],
-        )
-        doc_chunks = splitter.split_documents(docs)
+        from app.services.chunking_services import semantic_chunk, enrich_chunk_metadata
+        from app.services.retrieval_services import get_vector_store
 
-        from langchain_huggingface.embeddings import HuggingFaceEmbeddings
-        embeddings = HuggingFaceEmbeddings(
-            model_name="sentence-transformers/all-MiniLM-l6-v2",
+        # 1. Semantic chunking with cosine similarity boundaries
+        doc_chunks = semantic_chunk(docs)
+
+        # 2. Enrich with document title, page indices and summaries
+        doc_chunks = await enrich_chunk_metadata(
+            doc_chunks,
+            doc_title=file.filename,
+            generate_summaries=False,
         )
-        vector_store = PGVector(
-            embeddings=embeddings,
-            collection_name=str(conversation_id),
-            connection=os.environ.get("POSTGRES_URL"),
-        )
+
+        vector_store = get_vector_store(collection_name=str(conversation_id))
         vector_store.add_documents(documents=doc_chunks)
+
+        # 3. Track in Supabase document registry table if available
+        try:
+            supabase.table("documents").insert({
+                "conversation_id": str(conversation_id),
+                "doc_title": file.filename,
+                "file_size_mb": round(file_size_mb, 2),
+                "chunk_count": len(doc_chunks),
+            }).execute()
+        except Exception as reg_err:
+            logger.info("Document registry insert skipped: %s", reg_err)
 
         return JSONResponse(
             status_code=200,
-            content={"message": "File ingested successfully"},
+            content={
+                "message": "File ingested successfully",
+                "document": file.filename,
+                "chunks": len(doc_chunks),
+            },
         )
     except Exception as e:
         logger.exception("Problem in ingesting File")

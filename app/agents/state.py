@@ -1,6 +1,7 @@
 from typing_extensions import Annotated, TypedDict
-from typing import List, Optional
+from typing import List, Optional, Dict, Any
 from langchain_core.messages import HumanMessage, BaseMessage
+from langchain_core.documents import Document
 from langgraph.graph.message import add_messages
 import operator
 
@@ -9,6 +10,7 @@ class QueryState(TypedDict):
     
     
 class ChatState(TypedDict):
+    # Core existing fields
     user_id: str
     mode: str 
     messages: Annotated[list[BaseMessage], add_messages]
@@ -17,6 +19,19 @@ class ChatState(TypedDict):
     conversation_id: Optional[str]
     reason_response_a: Optional[str]
     reason_response_b: Optional[str]
-    
-    
-    
+
+    # Advanced RAG Pipeline fields (Phase 1, 2, 3)
+    original_query: Optional[str]
+    contextualized_query: Optional[str]
+    transformed_queries: Optional[list[str]]
+    doc_filter: Optional[list[str]]
+    retrieved_docs: Optional[list[Document]]
+    reranked_docs: Optional[list[Document]]
+    graded_docs: Optional[list[Document]]
+    rag_sources: Optional[list[Dict[str, Any]]]
+    doc_relevance: Optional[str]
+    web_search_results: Optional[str]
+    hallucination_status: Optional[str]
+    hallucination_retries: Optional[int]
+    answer_quality: Optional[str]
+    answer_quality_retries: Optional[int]

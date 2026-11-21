@@ -8,7 +8,8 @@ import os
 import psycopg
 
 from app.agents.state import ChatState
-from app.agents.nodes import generate_response, search_chat_response, medical_chat_response, writer_chat_response, programmer_chat_response, route_mode, route_to_mode, rag_chat_response, reason_llm_a_node, reason_llm_b_node, reason_synthesizer_node
+from app.agents.nodes import generate_response, search_chat_response, medical_chat_response, writer_chat_response, programmer_chat_response, route_mode, route_to_mode, reason_llm_a_node, reason_llm_b_node, reason_synthesizer_node
+from app.agents.rag_graph import build_rag_subgraph
 
 load_dotenv()
 
@@ -40,11 +41,13 @@ async def build_graph():
     tools = [search_tool]
     
     tool_node = ToolNode(tools)
+    rag_subgraph = build_rag_subgraph()
+
     graph = StateGraph(ChatState)
     graph.add_node("medical_node", medical_chat_response)
     graph.add_node("programmer_node", programmer_chat_response)
     graph.add_node("writer_node", writer_chat_response)
-    graph.add_node("rag_node", rag_chat_response)
+    graph.add_node("rag_node", rag_subgraph)
     graph.add_node("search_node", search_chat_response)
     graph.add_node("router_node", route_mode)
     graph.add_node("tools", tool_node)
