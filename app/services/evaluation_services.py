@@ -7,25 +7,21 @@ Computes the 4 standard production RAG metrics:
 2. Answer Relevancy (Question-Answer semantic alignment)
 3. Context Precision (Signal-to-noise ratio in retrieved context)
 4. Context Recall (Coverage of necessary reference ground truth facts)
+Reuses centralized LLM instances from llm_services.
 """
 
-import os
 import re
 import json
 import logging
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any
 from datetime import datetime
 from langchain_core.prompts import ChatPromptTemplate
-from langchain_openai import ChatOpenAI
+from app.services.llm_services import fast_llm_deterministic
 
 logger = logging.getLogger(__name__)
 
-_eval_llm = ChatOpenAI(
-    model="openai/gpt-oss-120b",
-    api_key=os.environ.get("GROQ_API_KEY"),
-    base_url="https://api.groq.com/openai/v1",
-    temperature=0.0,
-)
+# Reusing centralized deterministic fast LLM
+_eval_llm = fast_llm_deterministic
 
 FAITHFULNESS_PROMPT = """You are a rigorous factual accuracy evaluator.
 Given a Context and an Answer, identify all factual statements made in the Answer.
@@ -110,9 +106,7 @@ async def evaluate_rag_pipeline(
     contexts_list: List[List[str]],
     answers: List[str],
 ) -> Dict[str, Any]:
-    """
-    Run multi-metric evaluation across test dataset.
-    """
+    """Run multi-metric evaluation across test dataset."""
     faithfulness_scores = []
     relevancy_scores = []
     precision_scores = []

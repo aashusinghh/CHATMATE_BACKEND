@@ -2,23 +2,18 @@
 app/services/conversation_services.py
 
 Conversational RAG: Contextualizes follow-up questions using chat history.
-Converts ambiguous/pronoun-heavy questions into standalone search queries.
+Reuses centralized LLM instances from llm_services.
 """
 
-import os
 import logging
 from langchain_core.messages import BaseMessage, HumanMessage, AIMessage
 from langchain_core.prompts import ChatPromptTemplate
-from langchain_openai import ChatOpenAI
+from app.services.llm_services import fast_llm_deterministic
 
 logger = logging.getLogger(__name__)
 
-_contextualize_llm = ChatOpenAI(
-    model="openai/gpt-oss-120b",
-    api_key=os.environ.get("GROQ_API_KEY"),
-    base_url="https://api.groq.com/openai/v1",
-    temperature=0.0,
-)
+# Reusing centralized deterministic fast LLM
+_contextualize_llm = fast_llm_deterministic
 
 CONTEXTUALIZE_PROMPT = """Given the conversation history and a user's follow-up question, rewrite the question as a STANDALONE question that can be understood without the conversation history.
 
@@ -43,9 +38,7 @@ async def contextualize_query(
     messages: list[BaseMessage],
     max_history_turns: int = 6,
 ) -> str:
-    """
-    Rewrite a follow-up question as a standalone question using chat history.
-    """
+    """Rewrite a follow-up question as a standalone question using chat history."""
     if not query:
         return ""
 
@@ -54,7 +47,6 @@ async def contextualize_query(
         return query
 
     history_parts = []
-    # Exclude the latest message which is the current query itself
     for msg in recent_messages[:-1]:
         if isinstance(msg, HumanMessage):
             history_parts.append(f"User: {msg.content}")

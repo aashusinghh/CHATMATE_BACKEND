@@ -2,23 +2,17 @@
 app/services/query_services.py
 
 Query transformation strategies for Advanced RAG.
-- multi_query_transform: Generates multiple rephrasings of the user query
-- hyde_transform: Generates a hypothetical answer to embed instead of the question
+Reuses centralized LLM instances from llm_services.
 """
 
-import os
 import logging
 from langchain_core.prompts import ChatPromptTemplate
-from langchain_openai import ChatOpenAI
+from app.services.llm_services import fast_llm_creative
 
 logger = logging.getLogger(__name__)
 
-_query_llm = ChatOpenAI(
-    model="openai/gpt-oss-120b",
-    api_key=os.environ.get("GROQ_API_KEY"),
-    base_url="https://api.groq.com/openai/v1",
-    temperature=0.7,
-)
+# Reusing centralized creative LLM instance
+_query_llm = fast_llm_creative
 
 MULTI_QUERY_PROMPT = """You are a helpful search assistant.
 Given a user query, generate exactly 3 alternative search queries/rephrasings.

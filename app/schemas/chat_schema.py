@@ -13,7 +13,6 @@ class ChatRequest(BaseModel):
     @field_validator("mode")
     @classmethod
     def check_mode(cls, value):
-        print(value)
         allowed_mode = {"doctor", "programmer", "general", "writer", "rag", "reason"}
         if value not in allowed_mode:
             raise ValueError("Wrong mode")

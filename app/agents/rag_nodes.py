@@ -1,42 +1,38 @@
 """
 app/agents/rag_nodes.py
 
-The 9 nodes for the Advanced Agentic Self-Reflective Corrective RAG pipeline:
-1. contextualize_query_node - History-aware conversational reformulation
-2. query_transform_node     - Multi-query generation & adaptive re-query
-3. hybrid_retrieve_node     - Dense PGVector + Sparse BM25 retrieval
-4. rerank_node              - Cross-encoder reranking
-5. grade_documents_node     - LLM-as-judge relevance filtering
-6. web_search_fallback_node - DuckDuckGo fallback when local docs are insufficient
-7. rag_generate_node        - Cited synthesis generation with inline citations
-8. hallucination_check_node - Grounding validation loop
-9. answer_quality_node      - Self-reflective completeness and quality validation loop
+The 9 nodes for the Advanced Agentic Self-Reflective Corrective RAG pipeline.
+Cleaned up imports, reuses centralized LLM instances, and unified error handling.
 """
 
+import asyncio
 import logging
-from langchain_core.messages import HumanMessage, AIMessage
+from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.prompts import ChatPromptTemplate
-from langchain_community.tools import DuckDuckGoSearchRun
 
 from app.agents.state import ChatState
+from app.services.citation_services import (
+    build_cited_context,
+    build_source_list,
+    filter_cited_sources,
+)
 from app.services.conversation_services import contextualize_query
+from app.services.grading_services import check_hallucination, grade_document_relevance
+from app.services.llm_services import default_chat_llm, fast_llm_deterministic, get_search_tool
 from app.services.query_services import multi_query_transform
 from app.services.retrieval_services import (
+    get_or_build_bm25_index,
     hybrid_search,
     rerank_documents,
-    get_vector_store,
-    build_bm25_index,
 )
-from app.services.grading_services import (
-    grade_document_relevance,
-    check_hallucination,
-    _grading_llm,
-)
-from app.services.citation_services import build_cited_context, build_source_list
-from app.services.llm_services import medical_llm
 
 logger = logging.getLogger(__name__)
 MAX_HISTORY = 8
+
+# Reusable LLMs and tools from centralized llm_services
+_rag_generator_llm = default_chat_llm
+_grading_judge_llm = fast_llm_deterministic
+_search_tool = get_search_tool()
 
 
 async def contextualize_query_node(state: ChatState):
@@ -69,11 +65,27 @@ async def query_transform_node(state: ChatState):
     if not query:
         return {
             "transformed_queries": [],
+            "retrieved_docs": [],
+            "reranked_docs": [],
+            "graded_docs": [],
+            "web_search_results": "",
+            "rag_sources": [],
+            "candidate_sources": [],
+            "hallucination_retries": 0,
+            "hallucination_status": None,
         }
 
     transformed = await multi_query_transform(query)
     return {
         "transformed_queries": transformed,
+        "retrieved_docs": [],
+        "reranked_docs": [],
+        "graded_docs": [],
+        "web_search_results": "",
+        "rag_sources": [],
+        "candidate_sources": [],
+        "hallucination_retries": 0,
+        "hallucination_status": None,
     }
 
 
@@ -92,13 +104,10 @@ async def hybrid_retrieve_node(state: ChatState):
 
     bm25_index, bm25_docs = None, None
     try:
-        vector_store = get_vector_store(conversation_id)
-        all_docs = vector_store.similarity_search("", k=400)
-        if all_docs:
-            if doc_filter:
-                all_docs = [d for d in all_docs if d.metadata.get("doc_title") in doc_filter]
-            if all_docs:
-                bm25_index, bm25_docs = build_bm25_index(all_docs)
+        bm25_index, bm25_docs = await get_or_build_bm25_index(
+            collection_name=conversation_id,
+            doc_filter=doc_filter,
+        )
     except Exception as e:
         logger.warning("BM25 corpus extraction error: %s. Proceeding with dense search.", e)
 
@@ -122,7 +131,7 @@ async def rerank_node(state: ChatState):
     if not docs:
         return {"reranked_docs": []}
 
-    reranked = rerank_documents(query=query, documents=docs, top_k=5)
+    reranked = await asyncio.to_thread(rerank_documents, query=query, documents=docs, top_k=5)
     return {"reranked_docs": reranked}
 
 
@@ -142,6 +151,7 @@ async def grade_documents_node(state: ChatState):
         return {
             "graded_docs": relevant,
             "doc_relevance": "relevant",
+            "web_search_results": "",
         }
     else:
         return {
@@ -153,8 +163,7 @@ async def grade_documents_node(state: ChatState):
 async def web_search_fallback_node(state: ChatState):
     query = state.get("contextualized_query") or state.get("original_query", "")
     try:
-        search_tool = DuckDuckGoSearchRun(region="us-en")
-        web_results = search_tool.run(query)
+        web_results = await asyncio.to_thread(_search_tool.run, query)
         logger.info("Web search fallback obtained %d characters", len(web_results))
         return {
             "web_search_results": web_results,
@@ -208,21 +217,28 @@ async def rag_generate_node(state: ChatState):
     messages = prompt.format_messages(context=context, question=query)
 
     retries = state.get("hallucination_retries") or 0
+    attempt = (state.get("generation_attempt") or 0) + 1
     try:
-        res = await medical_llm.ainvoke(messages)
+        res = await _rag_generator_llm.ainvoke(messages)
+        # Do not append speculative drafts to checkpointed `messages`; only the
+        # terminal verified answer is committed in answer_quality_node.
         return {
             "llm_response": res.content,
-            "messages": [res],
+            "generation_attempt": attempt,
             "rag_sources": sources,
+            "candidate_sources": sources,
             "hallucination_retries": retries,
+            "rag_verified": False,
         }
     except Exception as e:
         logger.exception("RAG generation failed: %s", e)
         return {
             "llm_response": "Sorry, I couldn't generate an answer from the documents right now.",
-            "messages": [],
-            "rag_sources": sources,
+            "generation_attempt": attempt,
+            "rag_sources": [],
+            "candidate_sources": sources,
             "hallucination_retries": retries,
+            "rag_verified": False,
         }
 
 
@@ -267,17 +283,31 @@ async def answer_quality_node(state: ChatState):
     """
     Self-reflective node: Checks if the generated answer is sufficient.
     If insufficient, allows one retry re-entering query_transform.
+    When accepted (sufficient or retry limit exhausted), filters cited sources
+    and commits a single finalized AIMessage to conversation history.
     """
     query = state.get("contextualized_query") or state.get("original_query", "")
     answer = state.get("llm_response", "")
     retries = state.get("answer_quality_retries") or 0
+    all_sources = state.get("rag_sources") or []
+
+    def _finalize_accepted():
+        cited_sources, candidate_sources = filter_cited_sources(answer, all_sources)
+        return {
+            "answer_quality": "sufficient",
+            "llm_response": answer,
+            "messages": [AIMessage(content=answer, additional_kwargs={"sources": cited_sources})],
+            "rag_sources": cited_sources,
+            "candidate_sources": candidate_sources,
+            "rag_verified": True,
+        }
 
     if retries >= 1:
-        return {"answer_quality": "sufficient"}
+        return _finalize_accepted()
 
     try:
         prompt = ChatPromptTemplate.from_template(ANSWER_QUALITY_PROMPT)
-        chain = prompt | _grading_llm
+        chain = prompt | _grading_judge_llm
         result = await chain.ainvoke({"question": query, "answer": answer})
         verdict = result.content.strip().lower()
 
@@ -286,11 +316,12 @@ async def answer_quality_node(state: ChatState):
             return {
                 "answer_quality": "insufficient",
                 "answer_quality_retries": retries + 1,
+                "rag_verified": False,
             }
-        return {"answer_quality": "sufficient"}
+        return _finalize_accepted()
     except Exception as e:
         logger.warning("Answer quality check error: %s", e)
-        return {"answer_quality": "sufficient"}
+        return _finalize_accepted()
 
 
 def route_after_grading(state: ChatState) -> str:

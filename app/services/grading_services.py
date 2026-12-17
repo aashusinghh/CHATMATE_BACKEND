@@ -2,25 +2,21 @@
 app/services/grading_services.py
 
 LLM-as-judge services for Corrective RAG:
-- grade_document_relevance: Per-document relevance grading
-- check_hallucination: Verify generated response is grounded in retrieved context
+- Parallelized document relevance grading via asyncio.gather
+- Groundedness / hallucination checking
+Reuses centralized LLM instances from llm_services.
 """
 
-import os
+import asyncio
 import logging
 from typing import Tuple, List
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.documents import Document
-from langchain_openai import ChatOpenAI
+from app.services.llm_services import fast_llm_deterministic
 
 logger = logging.getLogger(__name__)
 
-_grading_llm = ChatOpenAI(
-    model="openai/gpt-oss-120b",
-    api_key=os.environ.get("GROQ_API_KEY"),
-    base_url="https://api.groq.com/openai/v1",
-    temperature=0.0,
-)
+_grading_llm = fast_llm_deterministic
 
 RELEVANCE_PROMPT = """You are a document relevance grader for a Retrieval-Augmented Generation (RAG) system.
 
@@ -62,13 +58,13 @@ async def grade_document_relevance(
     question: str,
     documents: List[Document],
 ) -> Tuple[List[Document], List[Document]]:
+    if not documents:
+        return [], []
+
     prompt = ChatPromptTemplate.from_template(RELEVANCE_PROMPT)
     chain = prompt | _grading_llm
 
-    relevant = []
-    irrelevant = []
-
-    for doc in documents:
+    async def _grade_one(doc: Document) -> Tuple[Document, bool]:
         try:
             result = await chain.ainvoke({
                 "question": question,
@@ -77,14 +73,17 @@ async def grade_document_relevance(
             grade = result.content.strip().lower()
             if "yes" in grade:
                 doc.metadata["relevance_grade"] = "relevant"
-                relevant.append(doc)
-            else:
-                doc.metadata["relevance_grade"] = "irrelevant"
-                irrelevant.append(doc)
+                return doc, True
+            doc.metadata["relevance_grade"] = "irrelevant"
+            return doc, False
         except Exception as e:
             logger.warning("Relevance grading failed for doc, retaining by default: %s", e)
-            relevant.append(doc)
+            return doc, True
 
+    graded_results = await asyncio.gather(*(_grade_one(doc) for doc in documents))
+
+    relevant = [doc for doc, is_rel in graded_results if is_rel]
+    irrelevant = [doc for doc, is_rel in graded_results if not is_rel]
     return relevant, irrelevant
 
 

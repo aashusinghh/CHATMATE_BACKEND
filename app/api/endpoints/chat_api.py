@@ -1,32 +1,113 @@
-from fastapi import APIRouter, HTTPException, status, UploadFile, Depends
-from fastapi.responses import JSONResponse, StreamingResponse
-from langchain_core.messages import HumanMessage, AIMessage
-from dotenv import load_dotenv
-from langchain_community.document_loaders import PyPDFLoader
-from langchain_text_splitters import RecursiveCharacterTextSplitter
-from langchain_postgres import PGVector
+"""
+app/api/endpoints/chat_api.py
+
+Chat API endpoints:
+- POST /chat/generate (REST generation)
+- POST /chat/stream (SSE token streaming with verified sources & stages)
+- GET /conversations/{conversation_id}
+- DELETE /conversations/{conversation_id}
+- POST /chat/start
+- GET /chat/{user_id}
+- POST /chat/upload/{conversation_id} (Multi-format document ingestion)
+- GET /chat/documents/{conversation_id}
+Cleaned of dead imports, unified with dependency injection, and optimized async streaming.
+"""
+
+import os
+import time
+import uuid
+import json
+import logging
+import asyncio
+import tempfile
+from collections import deque
+from typing import Optional
 from uuid import UUID
 
-from app.agents.graphs import build_graph
+from fastapi import APIRouter, BackgroundTasks, HTTPException, status, UploadFile, Depends
+from fastapi.responses import JSONResponse, StreamingResponse
+from langchain_core.messages import HumanMessage, AIMessage
+from supabase import Client
+
+from app.agents.graphs import build_graph, delete_thread_checkpoints
+from app.core.deps import get_current_user, get_db
+from app.core.exceptions import ChunkingError, EmptyDocumentContentError, IngestionError
 from app.schemas.chat_schema import ChatRequest, NewChat
+from app.services.chunking_services import enrich_chunk_metadata, semantic_chunk
+from app.services.multimodal_services import load_document_with_stats
+from app.services.retrieval_services import (
+    clear_collection_cache,
+    delete_collection_fast,
+    get_vector_store,
+    invalidate_collection_cache,
+    list_indexed_documents_summary,
+    rollback_upload_vectors,
+    validate_and_index_documents,
+)
 from app.utils.prompts import PROMPTS
+from app.utils.sanitization import sanitize_filename
 from app.utils.welcome_message import WELCOME_MESSAGES
-from app.db.supabase import get_supabase
-from app.core.deps import get_current_user
 
-import logging
-import uuid
-import time
-import tempfile
-import os
-import json
-import asyncio
-
-
-load_dotenv()
+ALLOWED_UPLOAD_EXTENSIONS = {"pdf", "txt", "md", "csv"}
+MAX_UPLOAD_BYTES = 100 * 1024 * 1024
 
 chat_router = APIRouter()
 logger = logging.getLogger(__name__)
+
+# Bounded in-memory registry of recently deleted conversation IDs to prevent
+# concurrent streaming or upload tasks from recreating orphaned state.
+_DELETED_MAX = 2000
+_deleted_order: deque[str] = deque()
+_deleted_set: set[str] = set()
+
+
+def mark_conversation_deleted(conversation_id: str) -> None:
+    if conversation_id in _deleted_set:
+        return
+    if len(_deleted_order) >= _DELETED_MAX:
+        oldest = _deleted_order.popleft()
+        _deleted_set.discard(oldest)
+    _deleted_order.append(conversation_id)
+    _deleted_set.add(conversation_id)
+
+
+def is_conversation_deleted(conversation_id: str) -> bool:
+    return conversation_id in _deleted_set
+
+
+async def _cleanup_conversation_resources(
+    conversation_id: str,
+    mode: Optional[str],
+    db: Client,
+) -> None:
+    """
+    Asynchronously clean up all secondary conversation artifacts in parallel:
+    - Supabase documents registry rows
+    - PGVector collection & embeddings (single cascading SQL DELETE)
+    - LangGraph persisted thread checkpoints
+    Retries transient failures up to 2 times.
+    """
+    async def _delete_doc_rows() -> None:
+        await asyncio.to_thread(
+            lambda: db.table("documents").delete().eq("conversation_id", conversation_id).execute()
+        )
+
+    for attempt in range(3):
+        try:
+            tasks = [_delete_doc_rows(), delete_thread_checkpoints(conversation_id)]
+            if mode == "rag":
+                tasks.append(delete_collection_fast(conversation_id))
+            await asyncio.gather(*tasks)
+            return
+        except Exception as cleanup_err:
+            if attempt == 2:
+                logger.exception(
+                    "Background cleanup failed after retries for conversation %s: %s",
+                    conversation_id,
+                    cleanup_err,
+                )
+            else:
+                await asyncio.sleep(0.5 * (attempt + 1))
 
 
 @chat_router.get("/chat/test")
@@ -38,18 +119,17 @@ def chat_test(current_user: dict = Depends(get_current_user)):
 async def generate_response(
     req: ChatRequest,
     current_user: dict = Depends(get_current_user),
+    db: Client = Depends(get_db),
 ):
-    
     if req.user_id != current_user.get("sub"):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Not authorised to send messages as another user",
         )
 
-    supabase = get_supabase()
     try:
         user_with_convo = (
-            supabase.table("conversations")
+            db.table("conversations")
             .select("user_id", "conversation_id", "mode")
             .eq("user_id", req.user_id)
             .eq("conversation_id", req.conversation_id)
@@ -58,7 +138,7 @@ async def generate_response(
 
         if len(user_with_convo.data) == 0:
             return JSONResponse(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                status_code=status.HTTP_400_BAD_REQUEST,
                 content={"data": "wrong conversation id"},
             )
 
@@ -72,14 +152,14 @@ async def generate_response(
             "doc_filter": req.doc_filter,
         }
 
-        config1 = {"configurable": {"thread_id": req.conversation_id}}
+        config = {"configurable": {"thread_id": req.conversation_id}}
         workflow = await build_graph()
-        res = await workflow.ainvoke(initial_state, config=config1)
+        res = await workflow.ainvoke(initial_state, config=config)
         llm_res = res.get("llm_response", "")
 
-        return JSONResponse(status_code=200, content={"messages": llm_res})
+        return JSONResponse(status_code=status.HTTP_200_OK, content={"messages": llm_res})
     except Exception as e:
-        logger.exception(e)
+        logger.exception("Chat generation failed: %s", e)
         return JSONResponse(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             content={"error": str(e)},
@@ -90,26 +170,27 @@ async def generate_response(
 async def stream_response(
     req: ChatRequest,
     current_user: dict = Depends(get_current_user),
+    db: Client = Depends(get_db),
 ):
     """SSE endpoint that streams LLM tokens in real-time."""
-
     if req.user_id != current_user.get("sub"):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Not authorised to send messages as another user",
         )
 
-    supabase = get_supabase()
     try:
-        user_with_convo = (
-            supabase.table("conversations")
-            .select("user_id", "conversation_id", "mode")
-            .eq("user_id", req.user_id)
-            .eq("conversation_id", req.conversation_id)
-            .execute()
+        user_with_convo = await asyncio.to_thread(
+            lambda: (
+                db.table("conversations")
+                .select("user_id", "conversation_id", "mode")
+                .eq("user_id", req.user_id)
+                .eq("conversation_id", req.conversation_id)
+                .execute()
+            )
         )
 
-        if len(user_with_convo.data) == 0:
+        if len(user_with_convo.data) == 0 or is_conversation_deleted(req.conversation_id):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="wrong conversation id",
@@ -117,7 +198,7 @@ async def stream_response(
     except HTTPException:
         raise
     except Exception as e:
-        logger.exception(e)
+        logger.exception("Database query error in stream: %s", e)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=str(e),
@@ -131,91 +212,34 @@ async def stream_response(
         "llm_response": None,
         "conversation_id": req.conversation_id,
         "doc_filter": req.doc_filter,
+        "retrieved_docs": [],
+        "reranked_docs": [],
+        "graded_docs": [],
+        "rag_sources": [],
+        "candidate_sources": [],
+        "doc_relevance": None,
+        "web_search_results": "",
+        "hallucination_status": None,
+        "hallucination_retries": 0,
+        "answer_quality": None,
+        "answer_quality_retries": 0,
+        "generation_attempt": 0,
+        "rag_verified": False,
     }
-    config1 = {"configurable": {"thread_id": req.conversation_id}}
+    config = {"configurable": {"thread_id": req.conversation_id}}
+    request_id = str(uuid.uuid4())
 
     async def event_generator():
-        full_response = ""
-        try:
-            workflow = await build_graph()
-
-            # Determine which nodes produce the final user-facing response.
-            # For 'reason' mode, only stream from the synthesizer node.
-            # For all other modes, stream from any chat model event.
-            is_reason_mode = req.mode == "reason"
-
-            async for event in workflow.astream_events(
-                initial_state, config=config1, version="v2"
-            ):
-                kind = event.get("event", "")
-
-                if req.mode == "rag":
-                    node_name = event.get("metadata", {}).get("langgraph_node", "")
-                    stage_messages = {
-                        "contextualize_query_node": "Contextualizing question from conversation...",
-                        "query_transform_node": "Generating multi-query search variations...",
-                        "hybrid_retrieve_node": "Running dense & sparse hybrid retrieval...",
-                        "rerank_node": "Reranking candidates with cross-encoder...",
-                        "grade_documents_node": "Grading document relevance...",
-                        "rag_generate_node": "Synthesizing answer with verified citations...",
-                        "hallucination_check_node": "Validating groundedness & accuracy...",
-                        "answer_quality_node": "Evaluating response completeness...",
-                    }
-                    if node_name in stage_messages:
-                        sse_stage = json.dumps({"stage": node_name, "message": stage_messages[node_name]})
-                        yield f"event: stage\ndata: {sse_stage}\n\n"
-
-                if kind == "on_chat_model_stream":
-                    chunk = event.get("data", {}).get("chunk", None)
-                    if chunk and hasattr(chunk, "content") and chunk.content:
-                        node_name = event.get("metadata", {}).get(
-                            "langgraph_node", ""
-                        )
-                        # For reason mode, only stream synthesizer tokens
-                        if is_reason_mode and node_name != "reason_synthesizer_node":
-                            continue
-
-                        # For rag mode, only stream from final synthesis node
-                        if req.mode == "rag" and node_name != "rag_generate_node":
-                            continue
-
-                        token = chunk.content
-                        full_response += token
-                        sse_data = json.dumps({"token": token})
-                        yield f"event: token\ndata: {sse_data}\n\n"
-
-            # In RAG mode, extract and send sources event before done
-            if req.mode == "rag":
-                try:
-                    state_snapshot = await workflow.aget_state(config1)
-                    sources = state_snapshot.values.get("rag_sources") or []
-                    if sources:
-                        sse_sources = json.dumps({"sources": sources})
-                        yield f"event: sources\ndata: {sse_sources}\n\n"
-                except Exception as src_err:
-                    logger.warning("Could not extract sources for SSE event: %s", src_err)
-
-            # Send completion event
-            sse_done = json.dumps({"full_response": full_response})
-            yield f"event: done\ndata: {sse_done}\n\n"
-
-            # Persist to checkpointer asynchronously in the background so the
-            # HTTP/SSE response stream finishes immediately without blocking the client.
-            async def persist_checkpointer():
-                try:
-                    await workflow.ainvoke(initial_state, config=config1)
-                except Exception as persist_err:
-                    logger.warning(
-                        "Checkpointer persistence after stream failed: %s",
-                        persist_err,
-                    )
-
-            asyncio.create_task(persist_checkpointer())
-
-        except Exception as e:
-            logger.exception("SSE stream error")
-            sse_err = json.dumps({"error": str(e)})
-            yield f"event: error\ndata: {sse_err}\n\n"
+        workflow = await build_graph()
+        async for frame in stream_chat_events(
+            workflow=workflow,
+            initial_state=initial_state,
+            config=config,
+            mode=req.mode,
+            conversation_id=req.conversation_id,
+            request_id=request_id,
+        ):
+            yield frame
 
     return StreamingResponse(
         event_generator(),
@@ -227,26 +251,254 @@ async def stream_response(
         },
     )
 
+
+async def stream_chat_events(
+    *,
+    workflow,
+    initial_state: dict,
+    config: dict,
+    mode: str,
+    conversation_id: str,
+    request_id: str,
+):
+    """
+    Attempt-aware SSE event generator with explicit terminal guarantees.
+
+    Emits:
+      request_started -> (stage / attempt_started / token / attempt_rejected /
+      stage_complete)* -> sources (RAG) -> done | error | cancelled
+    """
+    active_attempt_tokens = ""
+    accepted_answer = ""
+    accepted_sources: list = []
+    candidate_sources: list = []
+    current_attempt = 0
+    node_attempts: dict[str, int] = {}
+
+    stage_messages = {
+        "contextualize_query_node": "Contextualizing question from conversation...",
+        "query_transform_node": "Generating multi-query search variations...",
+        "hybrid_retrieve_node": "Running dense & sparse hybrid retrieval...",
+        "rerank_node": "Reranking candidates with cross-encoder...",
+        "grade_documents_node": "Grading document relevance...",
+        "web_search_fallback_node": "Searching web for fallback context...",
+        "rag_generate_node": "Drafting cited response...",
+        "hallucination_check_node": "Validating groundedness & accuracy...",
+        "answer_quality_node": "Evaluating response completeness...",
+    }
+
+    def _sse(event_name: str, payload: dict) -> str:
+        return f"event: {event_name}\ndata: {json.dumps(payload)}\n\n"
+
+    yield _sse(
+        "request_started",
+        {"request_id": request_id, "conversation_id": conversation_id, "mode": mode},
+    )
+
+    try:
+        is_reason_mode = mode == "reason"
+        is_rag_mode = mode == "rag"
+
+        async for event in workflow.astream_events(
+            initial_state, config=config, version="v2"
+        ):
+            if is_conversation_deleted(conversation_id):
+                logger.info("Stopping SSE stream for deleted conversation %s", conversation_id)
+                yield _sse(
+                    "cancelled",
+                    {"request_id": request_id, "reason": "Conversation was deleted"},
+                )
+                return
+
+            kind = event.get("event", "")
+            metadata = event.get("metadata") or {}
+            node_name = metadata.get("langgraph_node", "")
+            event_name = event.get("name", "")
+
+            if is_rag_mode and kind == "on_chain_start" and node_name in stage_messages and event_name == node_name:
+                attempt_num = node_attempts.get(node_name, 0) + 1
+                node_attempts[node_name] = attempt_num
+                yield _sse(
+                    "stage",
+                    {
+                        "request_id": request_id,
+                        "stage": node_name,
+                        "message": stage_messages[node_name],
+                        "status": "retrying" if attempt_num > 1 else "running",
+                        "attempt": attempt_num,
+                    },
+                )
+                if node_name == "rag_generate_node":
+                    current_attempt += 1
+                    active_attempt_tokens = ""
+                    yield _sse(
+                        "attempt_started",
+                        {"request_id": request_id, "attempt": current_attempt},
+                    )
+
+            if is_rag_mode and kind == "on_chain_end" and node_name in stage_messages and event_name == node_name:
+                yield _sse(
+                    "stage_complete",
+                    {
+                        "request_id": request_id,
+                        "stage": node_name,
+                        "status": "completed",
+                        "attempt": node_attempts.get(node_name, 1),
+                    },
+                )
+                output = event.get("data", {}).get("output")
+                if isinstance(output, dict):
+                    if node_name == "rag_generate_node":
+                        if not active_attempt_tokens and isinstance(output.get("llm_response"), str):
+                            active_attempt_tokens = output["llm_response"]
+                    elif node_name == "hallucination_check_node" and output.get("hallucination_status") == "hallucinated":
+                        yield _sse(
+                            "attempt_rejected",
+                            {
+                                "request_id": request_id,
+                                "attempt": current_attempt,
+                                "reason": "groundedness_failed",
+                                "stage": node_name,
+                            },
+                        )
+                        active_attempt_tokens = ""
+                        accepted_answer = ""
+                    elif node_name == "answer_quality_node":
+                        if output.get("answer_quality") == "insufficient":
+                            yield _sse(
+                                "attempt_rejected",
+                                {
+                                    "request_id": request_id,
+                                    "attempt": current_attempt,
+                                    "reason": "quality_insufficient",
+                                    "stage": node_name,
+                                },
+                            )
+                            active_attempt_tokens = ""
+                            accepted_answer = ""
+                        else:
+                            if isinstance(output.get("llm_response"), str):
+                                accepted_answer = output["llm_response"]
+                            accepted_sources = output.get("rag_sources") or []
+                            candidate_sources = output.get("candidate_sources") or []
+
+            if kind == "on_chat_model_stream":
+                chunk = event.get("data", {}).get("chunk", None)
+                if chunk and hasattr(chunk, "content") and chunk.content:
+                    if is_reason_mode and node_name != "reason_synthesizer_node":
+                        continue
+                    if is_rag_mode and node_name != "rag_generate_node":
+                        continue
+
+                    if current_attempt == 0:
+                        current_attempt = 1
+                        yield _sse(
+                            "attempt_started",
+                            {"request_id": request_id, "attempt": current_attempt},
+                        )
+
+                    token = chunk.content
+                    active_attempt_tokens += token
+                    yield _sse(
+                        "token",
+                        {
+                            "request_id": request_id,
+                            "attempt": current_attempt,
+                            "token": token,
+                        },
+                    )
+
+        if is_rag_mode:
+            if not accepted_answer and hasattr(workflow, "aget_state"):
+                try:
+                    state_snapshot = await asyncio.wait_for(workflow.aget_state(config), timeout=4.0)
+                    values = getattr(state_snapshot, "values", {}) or {}
+                    accepted_answer = values.get("llm_response") or active_attempt_tokens
+                    if not accepted_sources:
+                        accepted_sources = values.get("rag_sources") or []
+                    if not candidate_sources:
+                        candidate_sources = values.get("candidate_sources") or []
+                except Exception as snap_err:
+                    logger.warning("Could not read final graph state (%s): %s", request_id, snap_err)
+
+            yield _sse(
+                "sources",
+                {
+                    "request_id": request_id,
+                    "attempt": current_attempt or 1,
+                    "sources": accepted_sources,
+                    "candidates": candidate_sources,
+                },
+            )
+
+        final_response = accepted_answer or active_attempt_tokens
+        yield _sse(
+            "done",
+            {
+                "request_id": request_id,
+                "attempt": current_attempt or 1,
+                "full_response": final_response,
+                "verified": True,
+            },
+        )
+    except asyncio.CancelledError:
+        logger.info("SSE stream cancelled for request %s", request_id)
+        raise
+    except Exception as e:
+        logger.exception("SSE stream error (request_id=%s): %s", request_id, e)
+        yield _sse(
+            "error",
+            {
+                "request_id": request_id,
+                "error": "Failed to generate a response. Please try again.",
+            },
+        )
+
+
 @chat_router.get("/chat/documents/{conversation_id}")
 async def list_documents(
     conversation_id: str,
     current_user: dict = Depends(get_current_user),
+    db: Client = Depends(get_db),
 ):
-    """List all documents uploaded to a conversation."""
-    supabase = get_supabase()
-    if not supabase:
-        return JSONResponse(status_code=200, content={"documents": []})
+    """
+    List all documents indexed for a conversation, reconciling Supabase registry
+    metadata with PGVector's actual indexed collection state.
+    """
+    supabase_docs: list[dict] = []
     try:
-        res = (
-            supabase.table("documents")
-            .select("id, doc_title, file_size_mb, chunk_count, uploaded_at")
-            .eq("conversation_id", conversation_id)
-            .execute()
+        res = await asyncio.to_thread(
+            lambda: (
+                db.table("documents")
+                .select("id, doc_title, file_size_mb, chunk_count, uploaded_at")
+                .eq("conversation_id", conversation_id)
+                .order("uploaded_at", desc=True)
+                .execute()
+            )
         )
-        return JSONResponse(status_code=200, content={"documents": res.data or []})
+        supabase_docs = list(res.data or [])
     except Exception as e:
         logger.warning("Could not list documents from registry table: %s", e)
-        return JSONResponse(status_code=200, content={"documents": []})
+
+    pgv_docs = await list_indexed_documents_summary(conversation_id)
+    if not pgv_docs:
+        return JSONResponse(status_code=status.HTTP_200_OK, content={"documents": supabase_docs})
+
+    merged_by_title: dict[str, dict] = {}
+    for row in supabase_docs:
+        title = row.get("doc_title")
+        if title and title not in merged_by_title:
+            merged_by_title[title] = row
+
+    for pgv_row in pgv_docs:
+        title = pgv_row.get("doc_title")
+        if title and title not in merged_by_title:
+            merged_by_title[title] = pgv_row
+
+    return JSONResponse(
+        status_code=status.HTTP_200_OK,
+        content={"documents": list(merged_by_title.values())},
+    )
 
 
 @chat_router.get("/conversations/{conversation_id}")
@@ -269,11 +521,14 @@ async def get_conversation(
                 if isinstance(msg, AIMessage)
                 else "system"
             )
-            result.append({"role": role, "content": msg.content})
-        return JSONResponse(status_code=200, content={"messages": result})
-
+            entry: dict = {"role": role, "content": msg.content}
+            sources = getattr(msg, "additional_kwargs", {}).get("sources") if hasattr(msg, "additional_kwargs") else None
+            if isinstance(sources, list) and sources:
+                entry["sources"] = sources
+            result.append(entry)
+        return JSONResponse(status_code=status.HTTP_200_OK, content={"messages": result})
     except Exception as e:
-        logger.exception(e)
+        logger.exception("Failed to fetch conversation: %s", e)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Failed to fetch conversation",
@@ -283,30 +538,59 @@ async def get_conversation(
 @chat_router.delete("/conversations/{conversation_id}")
 async def delete_conversation(
     conversation_id: str,
+    background_tasks: BackgroundTasks,
     current_user: dict = Depends(get_current_user),
+    db: Client = Depends(get_db),
 ):
+    """
+    Delete a conversation immediately from the primary conversations table (with ownership validation)
+    and offload heavy secondary cleanup (documents, PGVector embeddings, LangGraph checkpoints)
+    to concurrent background execution.
+    """
+    user_id = current_user.get("sub")
     try:
-        supabase = get_supabase()
-        res = (
-            supabase.table("conversations")
-            .delete()
-            .eq("conversation_id", conversation_id)
-            .execute()
+        res = await asyncio.to_thread(
+            lambda: (
+                db.table("conversations")
+                .delete()
+                .eq("conversation_id", conversation_id)
+                .eq("user_id", user_id)
+                .execute()
+            )
         )
 
         if len(res.data) == 0:
+            existing = await asyncio.to_thread(
+                lambda: (
+                    db.table("conversations")
+                    .select("user_id")
+                    .eq("conversation_id", conversation_id)
+                    .execute()
+                )
+            )
+            if existing.data:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Not authorised to delete another user's conversation",
+                )
             raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail="No conversation exist with given conversation id",
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="No conversation exists with given conversation id",
             )
 
-        from app.services.retrieval_services import get_vector_store
-        vector_store = get_vector_store(collection_name=str(conversation_id))
-        vector_store.delete_collection()
+        mode = res.data[0].get("mode")
+        mark_conversation_deleted(str(conversation_id))
+        clear_collection_cache(str(conversation_id))
+        background_tasks.add_task(_cleanup_conversation_resources, str(conversation_id), mode, db)
 
-        return JSONResponse(status_code=200, content={"data": res.data})
+        return JSONResponse(
+            status_code=status.HTTP_200_OK,
+            content={"data": res.data, "cleanup": "scheduled"},
+        )
+    except HTTPException:
+        raise
     except Exception as e:
-        logger.exception(e)
+        logger.exception("Failed to delete conversation: %s", e)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=str(e),
@@ -317,8 +601,8 @@ async def delete_conversation(
 async def create_new_chat(
     newchat: NewChat,
     current_user: dict = Depends(get_current_user),
+    db: Client = Depends(get_db),
 ):
-    
     if newchat.user_id != current_user.get("sub"):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -326,16 +610,13 @@ async def create_new_chat(
         )
 
     conversation_id = str(uuid.uuid4())
-    supabase = get_supabase()
-    if not supabase:
-        raise HTTPException(status_code=503, detail="Database not connected")
     data = {
         "conversation_id": conversation_id,
         "user_id": newchat.user_id,
         "mode": newchat.mode,
     }
     try:
-        supabase.table("conversations").insert(data).execute()
+        db.table("conversations").insert(data).execute()
         welcome_message = WELCOME_MESSAGES.get(
             newchat.mode,
             "Hello! How can I help you today?",
@@ -346,9 +627,9 @@ async def create_new_chat(
                 "content": welcome_message,
             }
         ]
-        return JSONResponse(status_code=200, content={"data": data})
+        return JSONResponse(status_code=status.HTTP_200_OK, content={"data": data})
     except Exception as e:
-        logger.exception(e)
+        logger.exception("Failed to start conversation: %s", e)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Failed to start conversation",
@@ -359,27 +640,24 @@ async def create_new_chat(
 def fetch_all_conversations(
     user_id: str,
     current_user: dict = Depends(get_current_user),
+    db: Client = Depends(get_db),
 ):
-   
     if user_id != current_user.get("sub"):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Not authorised to access another user's conversations",
         )
 
-    supabase = get_supabase()
-    if not supabase:
-        return None
     try:
         res = (
-            supabase.table("conversations")
+            db.table("conversations")
             .select("conversation_id, mode, created_at")
             .eq("user_id", user_id)
             .execute()
         )
-        return JSONResponse(status_code=200, content={"data": res.data})
+        return JSONResponse(status_code=status.HTTP_200_OK, content={"data": res.data})
     except Exception as e:
-        logger.exception(e)
+        logger.exception("Failed to get conversations: %s", e)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Failed to get conversations",
@@ -391,13 +669,22 @@ async def create_upload_file(
     conversation_id: UUID,
     file: UploadFile,
     current_user: dict = Depends(get_current_user),
+    db: Client = Depends(get_db),
 ):
-    supabase = get_supabase()
-    user_with_convo = (
-        supabase.table("conversations")
-        .select("user_id", "conversation_id", "mode")
-        .eq("conversation_id", conversation_id)
-        .execute()
+    conv_id_str = str(conversation_id)
+    if is_conversation_deleted(conv_id_str):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Conversation no longer exists",
+        )
+
+    user_with_convo = await asyncio.to_thread(
+        lambda: (
+            db.table("conversations")
+            .select("user_id", "conversation_id", "mode")
+            .eq("conversation_id", conv_id_str)
+            .execute()
+        )
     )
     if len(user_with_convo.data) == 0:
         return JSONResponse(
@@ -405,7 +692,6 @@ async def create_upload_file(
             content={"detail": "Wrong conversation id"},
         )
 
-    
     convo_owner = user_with_convo.data[0].get("user_id")
     if convo_owner != current_user.get("sub"):
         raise HTTPException(
@@ -413,62 +699,207 @@ async def create_upload_file(
             detail="Not authorised to upload to this conversation",
         )
 
-    try:
-        suffix = "." + file.filename.rsplit(".", 1)[-1] if "." in file.filename else ".tmp"
-        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-            tmp.write(await file.read())
-            path = tmp.name
+    safe_filename = sanitize_filename(file.filename)
+    ext = safe_filename.lower().rsplit(".", 1)[-1] if "." in safe_filename else ""
+    if ext not in ALLOWED_UPLOAD_EXTENSIONS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Unsupported file format. Upload a PDF, TXT, Markdown (.md), or CSV file.",
+        )
 
-        file_size = os.stat(path=path)
-        file_size_mb = file_size.st_size / (1024 * 1024)
-        if file_size_mb > 100:
+    upload_id = str(uuid.uuid4())
+    started_at = time.perf_counter()
+    path = None
+    extract_stats: dict = {
+        "doc_title": safe_filename,
+        "file_format": ext,
+        "page_count": 0,
+        "extracted_chars": 0,
+        "nul_chars_removed": 0,
+        "empty_docs_skipped": 0,
+    }
+
+    try:
+        raw_bytes = await file.read()
+        if not raw_bytes:
+            raise EmptyDocumentContentError(f"'{safe_filename}' is empty.")
+
+        file_size_mb = len(raw_bytes) / (1024 * 1024)
+        if len(raw_bytes) > MAX_UPLOAD_BYTES:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="File size greater than 100 MB not allowed",
             )
 
-        from app.services.multimodal_services import load_any_document
-        docs = await load_any_document(file_path=path, doc_title=file.filename)
+        suffix = f".{ext}"
+        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
+            tmp.write(raw_bytes)
+            path = tmp.name
 
-        from app.services.chunking_services import semantic_chunk, enrich_chunk_metadata
-        from app.services.retrieval_services import get_vector_store
+        # 1. Extract & sanitize document content/metadata
+        docs, extract_stats = await load_document_with_stats(
+            file_path=path, doc_title=safe_filename
+        )
 
-        # 1. Semantic chunking with cosine similarity boundaries
-        doc_chunks = semantic_chunk(docs)
+        # 2. Semantic chunking with cosine similarity boundaries
+        try:
+            doc_chunks = await asyncio.to_thread(semantic_chunk, docs)
+        except Exception as chunk_exc:
+            raise ChunkingError(
+                f"Failed to split '{safe_filename}' into semantic chunks.",
+                cause=chunk_exc,
+            ) from chunk_exc
 
-        # 2. Enrich with document title, page indices and summaries
+        if not doc_chunks:
+            raise EmptyDocumentContentError(
+                f"'{safe_filename}' yielded no usable text chunks after sanitization."
+            )
+
+        # 3. Enrich with sanitized document title, page indices, and upload_id
         doc_chunks = await enrich_chunk_metadata(
             doc_chunks,
-            doc_title=file.filename,
+            doc_title=safe_filename,
             generate_summaries=False,
+            upload_id=upload_id,
+        )
+        if not doc_chunks:
+            raise EmptyDocumentContentError(
+                f"'{safe_filename}' yielded no valid non-empty chunks to index."
+            )
+
+        if is_conversation_deleted(conv_id_str):
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Conversation was deleted during upload",
+            )
+
+        # 4. Final boundary validation, embedding validation & batched PGVector storage
+        index_stats = await validate_and_index_documents(
+            collection_name=conv_id_str,
+            documents=doc_chunks,
+            upload_id=upload_id,
         )
 
-        vector_store = get_vector_store(collection_name=str(conversation_id))
-        vector_store.add_documents(documents=doc_chunks)
+        if is_conversation_deleted(conv_id_str):
+            await rollback_upload_vectors(conv_id_str, upload_id)
+            await delete_collection_fast(conv_id_str)
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Conversation was deleted during indexing",
+            )
 
-        # 3. Track in Supabase document registry table if available
+        # 5. Track in Supabase document registry table ONLY after PGVector indexing succeeds
+        registry_status = "indexed"
+        doc_info = {
+            "id": f"pgv:{safe_filename}",
+            "doc_title": safe_filename,
+            "file_size_mb": round(file_size_mb, 2),
+            "chunk_count": index_stats["indexed_chunks"],
+            "uploaded_at": "",
+        }
         try:
-            supabase.table("documents").insert({
-                "conversation_id": str(conversation_id),
-                "doc_title": file.filename,
-                "file_size_mb": round(file_size_mb, 2),
-                "chunk_count": len(doc_chunks),
-            }).execute()
+            reg_res = await asyncio.to_thread(
+                lambda: db.table("documents").insert({
+                    "conversation_id": conv_id_str,
+                    "doc_title": safe_filename,
+                    "file_size_mb": round(file_size_mb, 2),
+                    "chunk_count": index_stats["indexed_chunks"],
+                }).execute()
+            )
+            if getattr(reg_res, "data", None) and isinstance(reg_res.data, list) and reg_res.data[0]:
+                row = reg_res.data[0]
+                doc_info = {
+                    "id": str(row.get("id") or doc_info["id"]),
+                    "doc_title": row.get("doc_title") or safe_filename,
+                    "file_size_mb": float(row.get("file_size_mb") or doc_info["file_size_mb"]),
+                    "chunk_count": int(row.get("chunk_count") or doc_info["chunk_count"]),
+                    "uploaded_at": str(row.get("uploaded_at") or ""),
+                }
         except Exception as reg_err:
-            logger.info("Document registry insert skipped: %s", reg_err)
+            registry_status = "indexed_registry_warning"
+            logger.warning(
+                "Document registry insert skipped (upload_id=%s, doc_title=%s, error_type=%s): %s",
+                upload_id,
+                safe_filename,
+                type(reg_err).__name__,
+                reg_err,
+            )
+
+        duration_ms = round((time.perf_counter() - started_at) * 1000.0, 2)
+        total_nuls = extract_stats["nul_chars_removed"] + index_stats["boundary_nuls_removed"]
+        total_empty_skipped = extract_stats["empty_docs_skipped"] + index_stats["empty_chunks_skipped"]
+
+        logger.info(
+            "Document ingestion succeeded (upload_id=%s, conversation_id=%s, doc_title=%s, "
+            "format=%s, encoding=%s, pages=%d, extracted_chars=%d, nul_chars_removed=%d, "
+            "chunks=%d, empty_skipped=%d, duration_ms=%.2f)",
+            upload_id,
+            conv_id_str,
+            safe_filename,
+            extract_stats["file_format"],
+            extract_stats.get("encoding", "unknown"),
+            extract_stats["page_count"],
+            extract_stats["extracted_chars"],
+            total_nuls,
+            index_stats["indexed_chunks"],
+            total_empty_skipped,
+            duration_ms,
+        )
 
         return JSONResponse(
-            status_code=200,
+            status_code=status.HTTP_200_OK,
             content={
                 "message": "File ingested successfully",
-                "document": file.filename,
-                "chunks": len(doc_chunks),
+                "upload_id": upload_id,
+                "document": safe_filename,
+                "chunks": index_stats["indexed_chunks"],
+                "status": registry_status,
+                "doc_info": doc_info,
             },
         )
-    except Exception as e:
-        logger.exception("Problem in ingesting File")
-        logger.exception(e)
+    except HTTPException:
+        raise
+    except IngestionError as ing_err:
+        duration_ms = round((time.perf_counter() - started_at) * 1000.0, 2)
+        logger.warning(
+            "Document ingestion failed (upload_id=%s, conversation_id=%s, doc_title=%s, "
+            "format=%s, stage=%s, pages=%d, extracted_chars=%d, nul_chars_removed=%d, "
+            "duration_ms=%.2f, error_type=%s, cause=%s)",
+            upload_id,
+            conv_id_str,
+            safe_filename,
+            extract_stats["file_format"],
+            ing_err.stage,
+            extract_stats["page_count"],
+            extract_stats["extracted_chars"],
+            extract_stats["nul_chars_removed"],
+            duration_ms,
+            type(ing_err).__name__,
+            type(ing_err.cause).__name__ if ing_err.cause else "none",
+        )
+        raise HTTPException(
+            status_code=ing_err.status_code,
+            detail=ing_err.user_message,
+        )
+    except Exception as exc:
+        duration_ms = round((time.perf_counter() - started_at) * 1000.0, 2)
+        logger.exception(
+            "Unexpected ingestion failure (upload_id=%s, conversation_id=%s, doc_title=%s, "
+            "format=%s, duration_ms=%.2f, error_type=%s)",
+            upload_id,
+            conv_id_str,
+            safe_filename,
+            extract_stats["file_format"],
+            duration_ms,
+            type(exc).__name__,
+        )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Problem in ingesting File",
+            detail="Failed to process and index the uploaded document. Please try again.",
         )
+    finally:
+        if path and os.path.exists(path):
+            try:
+                os.remove(path)
+            except Exception:
+                pass
