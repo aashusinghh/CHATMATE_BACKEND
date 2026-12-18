@@ -20,6 +20,7 @@ from sqlalchemy.engine import Engine
 from langchain_core.documents import Document
 from langchain_postgres import PGVector
 from langchain_huggingface.embeddings import HuggingFaceEmbeddings
+from langsmith import trace, traceable
 from sentence_transformers import CrossEncoder
 
 from app.core.config import settings
@@ -142,6 +143,13 @@ def _rollback_upload_sync(upload_id: str) -> int:
         return 0
 
 
+@traceable(
+    name="ingestion.rollback_vectors",
+    run_type="tool",
+    process_inputs=lambda _: {},
+    process_outputs=lambda removed: {"removed_rows": removed},
+    exceptions_to_handle=(Exception,),
+)
 async def rollback_upload_vectors(collection_name: str, upload_id: str) -> int:
     """Invalidate caches and purge any partially committed vectors for ``upload_id``."""
     invalidate_collection_cache(collection_name)
@@ -195,7 +203,18 @@ async def validate_and_index_documents(
     vectors prior to database writes, and executes a compensating rollback if
     any batch fails partway through.
     """
-    cleaned_docs, boundary_nuls, empty_skipped = sanitize_documents(documents)
+    async with trace(
+        "ingestion.final_sanitization",
+        run_type="chain",
+        inputs={"document_count": len(documents)},
+        exceptions_to_handle=(Exception,),
+    ) as sanitization_run:
+        cleaned_docs, boundary_nuls, empty_skipped = sanitize_documents(documents)
+        sanitization_run.end(outputs={
+            "valid_document_count": len(cleaned_docs),
+            "nul_chars_removed": boundary_nuls,
+            "empty_documents_skipped": empty_skipped,
+        })
     if not cleaned_docs:
         raise VectorStorageError("No valid non-empty document chunks remain to index.")
 
@@ -212,12 +231,28 @@ async def validate_and_index_documents(
     try:
         for start in range(0, len(cleaned_docs), max(1, batch_size)):
             batch = cleaned_docs[start : start + max(1, batch_size)]
-            texts, metadatas, ids = _validate_batch_for_postgres(batch, upload_id=upload_id)
+            async with trace(
+                "ingestion.batch_validation",
+                run_type="chain",
+                inputs={"batch_size": len(batch)},
+                exceptions_to_handle=(Exception,),
+            ) as validation_run:
+                texts, metadatas, ids = _validate_batch_for_postgres(batch, upload_id=upload_id)
+                validation_run.end(outputs={"valid_chunk_count": len(texts)})
             if not texts:
                 continue
 
             try:
-                vectors = await asyncio.to_thread(embeddings.embed_documents, texts)
+                async with trace(
+                    "ingestion.embedding_generation",
+                    run_type="embedding",
+                    inputs={"text_count": len(texts)},
+                    exceptions_to_handle=(Exception,),
+                ) as embedding_run:
+                    vectors = await asyncio.to_thread(embeddings.embed_documents, texts)
+                    embedding_run.end(outputs={
+                        "vector_count": len(vectors) if isinstance(vectors, list) else 0,
+                    })
             except Exception as emb_exc:
                 raise EmbeddingGenerationError(
                     "Failed to generate embeddings for the uploaded document.",
@@ -241,13 +276,20 @@ async def validate_and_index_documents(
                 validated_vectors.append(float_vec)
 
             try:
-                await asyncio.to_thread(
-                    vector_store.add_embeddings,
-                    texts=texts,
-                    embeddings=validated_vectors,
-                    metadatas=metadatas,
-                    ids=ids,
-                )
+                async with trace(
+                    "ingestion.vector_storage",
+                    run_type="tool",
+                    inputs={"chunk_count": len(texts)},
+                    exceptions_to_handle=(Exception,),
+                ) as storage_run:
+                    await asyncio.to_thread(
+                        vector_store.add_embeddings,
+                        texts=texts,
+                        embeddings=validated_vectors,
+                        metadatas=metadatas,
+                        ids=ids,
+                    )
+                    storage_run.end(outputs={"stored_chunk_count": len(texts)})
             except Exception as db_exc:
                 raise VectorStorageError(
                     "Database error while saving document vectors. Any partial changes were rolled back.",

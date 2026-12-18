@@ -27,6 +27,7 @@ from uuid import UUID
 from fastapi import APIRouter, BackgroundTasks, HTTPException, status, UploadFile, Depends
 from fastapi.responses import JSONResponse, StreamingResponse
 from langchain_core.messages import HumanMessage, AIMessage
+from langsmith import trace, traceable
 from supabase import Client
 
 from app.agents.graphs import build_graph, delete_thread_checkpoints
@@ -59,6 +60,17 @@ logger = logging.getLogger(__name__)
 _DELETED_MAX = 2000
 _deleted_order: deque[str] = deque()
 _deleted_set: set[str] = set()
+
+
+def _ingestion_trace_inputs(inputs: dict) -> dict:
+    upload = inputs.get("file")
+    filename = sanitize_filename(getattr(upload, "filename", None))
+    file_format = filename.lower().rsplit(".", 1)[-1] if "." in filename else "unknown"
+    return {"file_format": file_format}
+
+
+def _ingestion_trace_outputs(output: object) -> dict:
+    return {"status_code": getattr(output, "status_code", None)}
 
 
 def mark_conversation_deleted(conversation_id: str) -> None:
@@ -665,6 +677,14 @@ def fetch_all_conversations(
 
 
 @chat_router.post("/chat/upload/{conversation_id}")
+@traceable(
+    name="document_ingestion",
+    run_type="chain",
+    tags=["rag", "ingestion"],
+    process_inputs=_ingestion_trace_inputs,
+    process_outputs=_ingestion_trace_outputs,
+    exceptions_to_handle=(Exception,),
+)
 async def create_upload_file(
     conversation_id: UUID,
     file: UploadFile,
@@ -720,30 +740,57 @@ async def create_upload_file(
     }
 
     try:
-        raw_bytes = await file.read()
-        if not raw_bytes:
-            raise EmptyDocumentContentError(f"'{safe_filename}' is empty.")
+        async with trace(
+            "ingestion.read_and_stage_upload",
+            run_type="tool",
+            inputs={"file_format": ext},
+            exceptions_to_handle=(Exception,),
+        ) as stage_run:
+            raw_bytes = await file.read()
+            if not raw_bytes:
+                raise EmptyDocumentContentError(f"'{safe_filename}' is empty.")
 
-        file_size_mb = len(raw_bytes) / (1024 * 1024)
-        if len(raw_bytes) > MAX_UPLOAD_BYTES:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="File size greater than 100 MB not allowed",
-            )
+            file_size_mb = len(raw_bytes) / (1024 * 1024)
+            if len(raw_bytes) > MAX_UPLOAD_BYTES:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="File size greater than 100 MB not allowed",
+                )
 
-        suffix = f".{ext}"
-        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-            tmp.write(raw_bytes)
-            path = tmp.name
+            suffix = f".{ext}"
+            with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
+                tmp.write(raw_bytes)
+                path = tmp.name
+            stage_run.end(outputs={"file_size_bytes": len(raw_bytes)})
 
         # 1. Extract & sanitize document content/metadata
-        docs, extract_stats = await load_document_with_stats(
-            file_path=path, doc_title=safe_filename
-        )
+        async with trace(
+            "ingestion.extract_and_sanitize",
+            run_type="parser",
+            inputs={"file_format": ext},
+            exceptions_to_handle=(Exception,),
+        ) as extract_run:
+            docs, extract_stats = await load_document_with_stats(
+                file_path=path, doc_title=safe_filename
+            )
+            extract_run.end(outputs={
+                "document_count": len(docs),
+                "page_count": extract_stats["page_count"],
+                "extracted_chars": extract_stats["extracted_chars"],
+                "nul_chars_removed": extract_stats["nul_chars_removed"],
+                "empty_documents_skipped": extract_stats["empty_docs_skipped"],
+            })
 
         # 2. Semantic chunking with cosine similarity boundaries
         try:
-            doc_chunks = await asyncio.to_thread(semantic_chunk, docs)
+            async with trace(
+                "ingestion.semantic_chunking",
+                run_type="chain",
+                inputs={"document_count": len(docs)},
+                exceptions_to_handle=(Exception,),
+            ) as chunk_run:
+                doc_chunks = await asyncio.to_thread(semantic_chunk, docs)
+                chunk_run.end(outputs={"chunk_count": len(doc_chunks)})
         except Exception as chunk_exc:
             raise ChunkingError(
                 f"Failed to split '{safe_filename}' into semantic chunks.",
@@ -756,12 +803,19 @@ async def create_upload_file(
             )
 
         # 3. Enrich with sanitized document title, page indices, and upload_id
-        doc_chunks = await enrich_chunk_metadata(
-            doc_chunks,
-            doc_title=safe_filename,
-            generate_summaries=False,
-            upload_id=upload_id,
-        )
+        async with trace(
+            "ingestion.metadata_enrichment",
+            run_type="chain",
+            inputs={"chunk_count": len(doc_chunks), "generate_summaries": False},
+            exceptions_to_handle=(Exception,),
+        ) as enrichment_run:
+            doc_chunks = await enrich_chunk_metadata(
+                doc_chunks,
+                doc_title=safe_filename,
+                generate_summaries=False,
+                upload_id=upload_id,
+            )
+            enrichment_run.end(outputs={"enriched_chunk_count": len(doc_chunks)})
         if not doc_chunks:
             raise EmptyDocumentContentError(
                 f"'{safe_filename}' yielded no valid non-empty chunks to index."
@@ -774,11 +828,18 @@ async def create_upload_file(
             )
 
         # 4. Final boundary validation, embedding validation & batched PGVector storage
-        index_stats = await validate_and_index_documents(
-            collection_name=conv_id_str,
-            documents=doc_chunks,
-            upload_id=upload_id,
-        )
+        async with trace(
+            "ingestion.validate_and_index",
+            run_type="chain",
+            inputs={"chunk_count": len(doc_chunks)},
+            exceptions_to_handle=(Exception,),
+        ) as index_run:
+            index_stats = await validate_and_index_documents(
+                collection_name=conv_id_str,
+                documents=doc_chunks,
+                upload_id=upload_id,
+            )
+            index_run.end(outputs=index_stats)
 
         if is_conversation_deleted(conv_id_str):
             await rollback_upload_vectors(conv_id_str, upload_id)
@@ -798,14 +859,21 @@ async def create_upload_file(
             "uploaded_at": "",
         }
         try:
-            reg_res = await asyncio.to_thread(
-                lambda: db.table("documents").insert({
-                    "conversation_id": conv_id_str,
-                    "doc_title": safe_filename,
-                    "file_size_mb": round(file_size_mb, 2),
-                    "chunk_count": index_stats["indexed_chunks"],
-                }).execute()
-            )
+            async with trace(
+                "ingestion.registry_insert",
+                run_type="tool",
+                inputs={"chunk_count": index_stats["indexed_chunks"]},
+                exceptions_to_handle=(Exception,),
+            ) as registry_run:
+                reg_res = await asyncio.to_thread(
+                    lambda: db.table("documents").insert({
+                        "conversation_id": conv_id_str,
+                        "doc_title": safe_filename,
+                        "file_size_mb": round(file_size_mb, 2),
+                        "chunk_count": index_stats["indexed_chunks"],
+                    }).execute()
+                )
+                registry_run.end(outputs={"registered": True})
             if getattr(reg_res, "data", None) and isinstance(reg_res.data, list) and reg_res.data[0]:
                 row = reg_res.data[0]
                 doc_info = {
