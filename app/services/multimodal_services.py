@@ -15,6 +15,7 @@ import asyncio
 import csv
 import io
 import logging
+import re
 from typing import Any, Dict, List, Tuple
 
 from langchain_community.document_loaders import PyPDFLoader
@@ -31,12 +32,45 @@ from app.utils.sanitization import (
 logger = logging.getLogger(__name__)
 
 
+_MULTI_SPACE_COL_RE = re.compile(r"\s{2,}")
+
+
+def _is_table_line(line: str) -> bool:
+    """
+    Return True only for lines with genuine tabular column structure:
+    - Pipe-delimited rows with at least 2 non-empty cells (e.g. 'A | B', '| --- | --- |')
+    - Tab-delimited rows with at least 2 non-empty cells
+    - Space-aligned rows with at least 3 columns separated by 2+ spaces
+      (avoids false positives on justified prose containing a single double-space)
+    """
+    stripped = line.strip()
+    if not stripped:
+        return False
+
+    if "|" in stripped:
+        cells = [cell.strip() for cell in stripped.split("|") if cell.strip()]
+        return len(cells) >= 2
+
+    if "\t" in stripped:
+        cells = [cell.strip() for cell in stripped.split("\t") if cell.strip()]
+        return len(cells) >= 2
+
+    if "  " in stripped:
+        cols = [col.strip() for col in _MULTI_SPACE_COL_RE.split(stripped) if col.strip()]
+        return len(cols) >= 3
+
+    return False
+
+
 def extract_tables_from_text(text: str, page_num: int, doc_title: str) -> List[Document]:
     """
-    Extract structured tabular rows from document page text.
+    Extract structured tabular blocks from document page text.
 
-    ``page_num`` may be 0-indexed (from PyPDFLoader) or 1-indexed; emitted table
-    documents always carry normalized 1-indexed ``page >= 1``.
+    Requires at least 2 consecutive table-structured lines and immediately closes
+    the block on any non-table line (prose or blank) so normal paragraphs are never
+    duplicated as synthetic table documents. ``page_num`` may be 0-indexed (from
+    PyPDFLoader) or 1-indexed; emitted table documents always carry normalized
+    1-indexed ``page >= 1``.
     """
     cleaned_text = clean_text(text)
     if not cleaned_text.strip():
@@ -45,14 +79,14 @@ def extract_tables_from_text(text: str, page_num: int, doc_title: str) -> List[D
     one_based_page = max(1, int(page_num) + 1)
     safe_title = sanitize_filename(doc_title)
     tables: List[Document] = []
-    lines = cleaned_text.split("\n")
+    seen_tables: set[str] = set()
     table_lines: List[str] = []
-    in_table = False
 
     def _flush_table() -> None:
         if len(table_lines) >= 2:
             table_content = "\n".join(table_lines).strip()
-            if table_content:
+            if table_content and table_content not in seen_tables:
+                seen_tables.add(table_content)
                 tables.append(
                     Document(
                         page_content=f"[Table Page {one_based_page}]:\n{table_content}",
@@ -65,18 +99,14 @@ def extract_tables_from_text(text: str, page_num: int, doc_title: str) -> List[D
                     )
                 )
 
-    for line in lines:
-        if "|" in line or (len(line.split()) >= 3 and ("  " in line or "\t" in line)):
-            in_table = True
+    for line in cleaned_text.split("\n"):
+        if _is_table_line(line):
             table_lines.append(line)
-        elif in_table and line.strip() == "":
+        elif table_lines:
             _flush_table()
             table_lines = []
-            in_table = False
-        elif in_table:
-            table_lines.append(line)
 
-    if in_table:
+    if table_lines:
         _flush_table()
 
     return tables
@@ -181,12 +211,16 @@ async def load_document_with_stats(
 
     sanitized_docs, nul_removed, empty_pages_skipped = sanitize_documents(raw_docs)
     extracted_chars = sum(len(doc.page_content) for doc in sanitized_docs)
+    table_doc_count = sum(1 for doc in sanitized_docs if doc.metadata.get("content_type") == "table")
+    page_doc_count = len(sanitized_docs) - table_doc_count
 
     stats: Dict[str, Any] = {
         "doc_title": safe_title,
         "file_format": ext,
         "encoding": encoding_used,
         "page_count": max(1, page_count),
+        "page_doc_count": page_doc_count,
+        "table_doc_count": table_doc_count,
         "extracted_chars": extracted_chars,
         "nul_chars_removed": decoded_nuls + nul_removed,
         "empty_docs_skipped": empty_pages_skipped,

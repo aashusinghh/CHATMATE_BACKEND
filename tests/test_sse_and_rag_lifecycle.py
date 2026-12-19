@@ -24,6 +24,11 @@ from app.api.endpoints.chat_api import (
     stream_chat_events,
 )
 from app.services.citation_services import build_source_list, filter_cited_sources
+from app.services.grading_services import (
+    HallucinationFeedback,
+    HallucinationIssue,
+    check_hallucination,
+)
 
 
 def _parse_sse_frames(frames: list[str]) -> list[tuple[str, dict]]:
@@ -41,9 +46,14 @@ def _parse_sse_frames(frames: list[str]) -> list[tuple[str, dict]]:
     return parsed
 
 
-def _make_initial_rag_state(query: str, conv_id: str = "conv-test") -> dict:
+def _make_initial_rag_state(
+    query: str,
+    conv_id: str = "conv-test",
+    execution_mode: str = "think",
+) -> dict:
     return {
         "mode": "rag",
+        "execution_mode": execution_mode,
         "user_id": "user-1",
         "messages": [HumanMessage(content=query)],
         "system_prompt": "Be concise and accurate.",
@@ -59,6 +69,8 @@ def _make_initial_rag_state(query: str, conv_id: str = "conv-test") -> dict:
         "web_search_results": "",
         "hallucination_status": None,
         "hallucination_retries": 0,
+        "hallucination_feedback": None,
+        "previous_answer": None,
         "answer_quality": None,
         "answer_quality_retries": 0,
         "generation_attempt": 0,
@@ -351,6 +363,258 @@ class TestDocumentSyncAndHistoryCitations(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(len(body["messages"]), 2)
         self.assertEqual(body["messages"][1]["sources"], saved_sources)
+
+
+class TestFeedbackDrivenRegeneration(unittest.IsolatedAsyncioTestCase):
+    async def test_check_hallucination_returns_structured_feedback_and_parses_fenced_json(self):
+        doc = Document(
+            page_content="Metformin reduces hepatic glucose production. Starting dose is 500 mg once daily.",
+            metadata={"doc_title": "med.pdf", "page": 2},
+        )
+        fenced_json = """```json
+        {
+          "verdict": "hallucinated",
+          "issues": [
+            {
+              "claim": "Starting dose is 2000 mg daily and it causes hair loss.",
+              "reason": "Source states starting dose is 500 mg once daily and does not mention hair loss.",
+              "relevant_evidence": "Starting dose is 500 mg once daily.",
+              "suggested_correction": "State that the starting dose is 500 mg once daily and remove the unsupported hair loss claim."
+            }
+          ],
+          "insufficient_evidence": true,
+          "regeneration_instructions": "Correct the starting dose to 500 mg once daily and omit hair loss since it is absent from sources."
+        }
+        ```"""
+        fake_llm = RunnableLambda(lambda _: AIMessage(content=fenced_json))
+
+        with patch("app.services.grading_services._grading_llm", fake_llm):
+            feedback = await check_hallucination(
+                answer="Metformin lowers glucose. Starting dose is 2000 mg daily and it causes hair loss.",
+                source_documents=[doc],
+                question="What is the starting dose of Metformin?",
+            )
+
+        self.assertIsInstance(feedback, HallucinationFeedback)
+        self.assertEqual(feedback.verdict, "hallucinated")
+        self.assertTrue(feedback.insufficient_evidence)
+        self.assertEqual(len(feedback.issues), 1)
+        self.assertIn("2000 mg", feedback.issues[0].claim)
+        self.assertIn("500 mg", feedback.issues[0].relevant_evidence)
+        self.assertIn("500 mg", feedback.issues[0].suggested_correction)
+
+    async def test_check_hallucination_handles_invalid_output_gracefully(self):
+        doc = Document(page_content="Metformin reduces hepatic glucose production.", metadata={"doc_title": "med.pdf", "page": 1})
+        bad_llm = RunnableLambda(lambda _: AIMessage(content="not json at all"))
+
+        with patch("app.services.grading_services._grading_llm", bad_llm):
+            feedback = await check_hallucination("Metformin lowers glucose.", [doc], question="How does it work?")
+
+        self.assertEqual(feedback.verdict, "grounded")
+        self.assertEqual(feedback.issues, [])
+
+    async def test_grounded_answer_passes_without_regeneration(self):
+        doc = Document(
+            page_content="Metformin reduces hepatic glucose production.",
+            metadata={"doc_title": "med.pdf", "page": 1, "rerank_score": 2.0},
+        )
+        gen_prompts: list[str] = []
+
+        async def fake_gen(messages):
+            gen_prompts.append(messages[-1].content)
+            return AIMessage(content="Metformin reduces hepatic glucose production [Source 1].")
+
+        judge_payload = json.dumps({
+            "verdict": "grounded",
+            "issues": [],
+            "insufficient_evidence": False,
+            "regeneration_instructions": "",
+        })
+        mock_gen_llm = MagicMock()
+        mock_gen_llm.ainvoke = AsyncMock(side_effect=fake_gen)
+
+        app_graph = build_rag_subgraph()
+        with (
+            patch("app.agents.rag_nodes.contextualize_query", AsyncMock(return_value="How does Metformin work?")),
+            patch("app.agents.rag_nodes.multi_query_transform", AsyncMock(return_value=["How does Metformin work?"])),
+            patch("app.agents.rag_nodes.get_or_build_bm25_index", AsyncMock(return_value=(None, []))),
+            patch("app.agents.rag_nodes.hybrid_search", AsyncMock(return_value=[doc])),
+            patch("app.agents.rag_nodes.rerank_documents", return_value=[doc]),
+            patch("app.agents.rag_nodes.grade_document_relevance", AsyncMock(return_value=([doc], []))),
+            patch("app.services.grading_services._grading_llm", RunnableLambda(lambda _: AIMessage(content=judge_payload))),
+            patch("app.agents.rag_nodes._rag_generator_llm", mock_gen_llm),
+            patch("app.agents.rag_nodes._grading_judge_llm", RunnableLambda(lambda _: AIMessage(content="sufficient"))),
+        ):
+            result = await app_graph.ainvoke(_make_initial_rag_state("How does Metformin work?"))
+
+        self.assertEqual(len(gen_prompts), 1)
+        self.assertNotIn("GROUNDEDNESS FEEDBACK", gen_prompts[0])
+        self.assertIsNone(result.get("hallucination_feedback"))
+        self.assertIsNone(result.get("previous_answer"))
+        self.assertTrue(result["rag_verified"])
+
+    async def test_partial_hallucination_and_insufficient_evidence_drive_corrected_regeneration(self):
+        doc = Document(
+            page_content="Metformin reduces hepatic glucose production. Starting dose is 500 mg once daily.",
+            metadata={"doc_title": "med.pdf", "page": 2, "rerank_score": 2.8},
+        )
+        gen_prompts: list[str] = []
+
+        async def fake_gen(messages):
+            prompt_text = messages[-1].content
+            gen_prompts.append(prompt_text)
+            if len(gen_prompts) == 1:
+                return AIMessage(
+                    content=(
+                        "Metformin reduces hepatic glucose production [Source 1]. "
+                        "The starting dose is 2000 mg daily and it eliminates kidney disease."
+                    )
+                )
+            self.assertIn("PREVIOUS ANSWER (failed verification):", prompt_text)
+            self.assertIn("GROUNDEDNESS FEEDBACK:", prompt_text)
+            self.assertIn("2000 mg", prompt_text)
+            self.assertIn("500 mg once daily", prompt_text)
+            self.assertIn("Evidence Limitation:", prompt_text)
+            return AIMessage(
+                content=(
+                    "Metformin reduces hepatic glucose production, and the starting dose is 500 mg once daily [Source 1]. "
+                    "The provided documents do not mention effects on kidney disease."
+                )
+            )
+
+        hall_calls = 0
+
+        async def fake_judge(_):
+            nonlocal hall_calls
+            hall_calls += 1
+            if hall_calls == 1:
+                return AIMessage(
+                    content=json.dumps({
+                        "verdict": "hallucinated",
+                        "issues": [
+                            {
+                                "claim": "The starting dose is 2000 mg daily.",
+                                "reason": "Contradicts source text stating 500 mg once daily.",
+                                "relevant_evidence": "Starting dose is 500 mg once daily.",
+                                "suggested_correction": "Correct the starting dose to 500 mg once daily [Source 1].",
+                            },
+                            {
+                                "claim": "It eliminates kidney disease.",
+                                "reason": "Not mentioned in the provided source documents.",
+                                "relevant_evidence": "",
+                                "suggested_correction": "Remove this claim and state that the documents lack evidence about kidney disease.",
+                            },
+                        ],
+                        "insufficient_evidence": True,
+                        "regeneration_instructions": "Keep the hepatic glucose statement, fix the dose to 500 mg once daily, and acknowledge missing kidney disease evidence.",
+                    })
+                )
+            return AIMessage(
+                content=json.dumps({
+                    "verdict": "grounded",
+                    "issues": [],
+                    "insufficient_evidence": False,
+                    "regeneration_instructions": "",
+                })
+            )
+
+        mock_gen_llm = MagicMock()
+        mock_gen_llm.ainvoke = AsyncMock(side_effect=fake_gen)
+
+        app_graph = build_rag_subgraph()
+        with (
+            patch("app.agents.rag_nodes.contextualize_query", AsyncMock(return_value="What is Metformin's dose and effect?")),
+            patch("app.agents.rag_nodes.multi_query_transform", AsyncMock(return_value=["What is Metformin's dose and effect?"])),
+            patch("app.agents.rag_nodes.get_or_build_bm25_index", AsyncMock(return_value=(None, []))),
+            patch("app.agents.rag_nodes.hybrid_search", AsyncMock(return_value=[doc])),
+            patch("app.agents.rag_nodes.rerank_documents", return_value=[doc]),
+            patch("app.agents.rag_nodes.grade_document_relevance", AsyncMock(return_value=([doc], []))),
+            patch("app.services.grading_services._grading_llm", RunnableLambda(fake_judge)),
+            patch("app.agents.rag_nodes._rag_generator_llm", mock_gen_llm),
+            patch("app.agents.rag_nodes._grading_judge_llm", RunnableLambda(lambda _: AIMessage(content="sufficient"))),
+        ):
+            result = await app_graph.ainvoke(_make_initial_rag_state("What is Metformin's dose and effect?"))
+
+        self.assertEqual(len(gen_prompts), 2)
+        self.assertEqual(hall_calls, 2)
+        self.assertIn("500 mg once daily", result["llm_response"])
+        self.assertIn("do not mention effects on kidney disease", result["llm_response"])
+        self.assertIsNone(result.get("hallucination_feedback"))
+        self.assertIsNone(result.get("previous_answer"))
+        self.assertTrue(result["rag_verified"])
+
+    async def test_repeated_hallucinations_respect_max_retry_limit_and_do_not_leak_across_queries(self):
+        doc = Document(
+            page_content="Aspirin inhibits COX enzymes.",
+            metadata={"doc_title": "pharm.pdf", "page": 1, "rerank_score": 2.0},
+        )
+        gen_prompts_by_turn: list[str] = []
+
+        async def fake_gen(messages):
+            prompt_text = messages[-1].content
+            gen_prompts_by_turn.append(prompt_text)
+            return AIMessage(content="Aspirin cures all viral infections [Source 1].")
+
+        always_hallucinated = HallucinationFeedback(
+            verdict="hallucinated",
+            issues=[
+                HallucinationIssue(
+                    claim="Aspirin cures all viral infections.",
+                    reason="Not stated in the source text.",
+                    relevant_evidence="Aspirin inhibits COX enzymes.",
+                    suggested_correction="State only that Aspirin inhibits COX enzymes.",
+                )
+            ],
+            insufficient_evidence=True,
+            regeneration_instructions="Remove the viral cure claim.",
+        )
+
+        from langgraph.graph import START, END, StateGraph
+        from app.agents.state import ChatState
+
+        parent = StateGraph(ChatState)
+        parent.add_node("rag", build_rag_subgraph())
+        parent.add_edge(START, "rag")
+        parent.add_edge("rag", END)
+        app_graph = parent.compile(checkpointer=MemorySaver())
+
+        with (
+            patch("app.agents.rag_nodes.contextualize_query", AsyncMock(side_effect=["Q1?", "Q2?"])),
+            patch("app.agents.rag_nodes.multi_query_transform", AsyncMock(side_effect=[["Q1?"], ["Q2?"]])),
+            patch("app.agents.rag_nodes.get_or_build_bm25_index", AsyncMock(return_value=(None, []))),
+            patch("app.agents.rag_nodes.hybrid_search", AsyncMock(return_value=[doc])),
+            patch("app.agents.rag_nodes.rerank_documents", return_value=[doc]),
+            patch("app.agents.rag_nodes.grade_document_relevance", AsyncMock(return_value=([doc], []))),
+            patch("app.agents.rag_nodes.check_hallucination", AsyncMock(return_value=always_hallucinated)),
+            patch("app.agents.rag_nodes._rag_generator_llm", MagicMock(ainvoke=AsyncMock(side_effect=fake_gen))),
+            patch("app.agents.rag_nodes._grading_judge_llm", RunnableLambda(lambda _: AIMessage(content="sufficient"))),
+        ):
+            config = {"configurable": {"thread_id": "thread-leak-check"}}
+            res1 = await app_graph.ainvoke(_make_initial_rag_state("Q1?", "thread-leak-check"), config=config)
+
+            # 1 initial + 2 retries = 3 total generation attempts on Turn 1
+            self.assertEqual(len(gen_prompts_by_turn), 3)
+            self.assertNotIn("GROUNDEDNESS FEEDBACK", gen_prompts_by_turn[0])
+            self.assertIn("GROUNDEDNESS FEEDBACK", gen_prompts_by_turn[1])
+            self.assertIn("GROUNDEDNESS FEEDBACK", gen_prompts_by_turn[2])
+            self.assertIsNone(res1.get("hallucination_feedback"))
+            self.assertIsNone(res1.get("previous_answer"))
+
+            # Turn 2 with minimal state (omitting feedback/retry resets) must NOT leak Turn 1 state
+            minimal_turn2 = {
+                "mode": "rag",
+                "execution_mode": "think",
+                "user_id": "user-1",
+                "messages": [HumanMessage(content="Q2?")],
+                "system_prompt": "Be concise.",
+                "conversation_id": "thread-leak-check",
+            }
+            res2 = await app_graph.ainvoke(minimal_turn2, config=config)
+            # First generation of Turn 2 (index 3) must use initial prompt without Turn 1 feedback
+            self.assertEqual(len(gen_prompts_by_turn), 6)
+            self.assertNotIn("GROUNDEDNESS FEEDBACK", gen_prompts_by_turn[3])
+            self.assertIn("GROUNDEDNESS FEEDBACK", gen_prompts_by_turn[4])
+            self.assertIsNone(res2.get("hallucination_feedback"))
 
 
 if __name__ == "__main__":

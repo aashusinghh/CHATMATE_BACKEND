@@ -156,15 +156,34 @@ async def generate_response(
 
         initial_state = {
             "mode": req.mode,
+            "execution_mode": req.execution_mode,
             "user_id": req.user_id,
             "messages": [HumanMessage(content=req.query)],
             "system_prompt": PROMPTS[req.mode],
             "llm_response": None,
             "conversation_id": req.conversation_id,
             "doc_filter": req.doc_filter,
+            "doc_relevance": None,
+            "web_search_results": "",
+            "hallucination_status": None,
+            "hallucination_retries": 0,
+            "hallucination_feedback": None,
+            "previous_answer": None,
+            "answer_quality": None,
+            "answer_quality_retries": 0,
+            "generation_attempt": 0,
+            "rag_verified": False,
         }
 
-        config = {"configurable": {"thread_id": req.conversation_id}}
+        config = {
+            "configurable": {"thread_id": req.conversation_id},
+            "metadata": {
+                "execution_mode": req.execution_mode,
+                "chat_mode": req.mode,
+                "conversation_id": req.conversation_id,
+            },
+            "tags": [req.mode, f"execution_mode:{req.execution_mode}"] if req.mode == "rag" else [req.mode],
+        }
         workflow = await build_graph()
         res = await workflow.ainvoke(initial_state, config=config)
         llm_res = res.get("llm_response", "")
@@ -218,6 +237,7 @@ async def stream_response(
 
     initial_state = {
         "mode": req.mode,
+        "execution_mode": req.execution_mode,
         "user_id": req.user_id,
         "messages": [HumanMessage(content=req.query)],
         "system_prompt": PROMPTS[req.mode],
@@ -233,12 +253,22 @@ async def stream_response(
         "web_search_results": "",
         "hallucination_status": None,
         "hallucination_retries": 0,
+        "hallucination_feedback": None,
+        "previous_answer": None,
         "answer_quality": None,
         "answer_quality_retries": 0,
         "generation_attempt": 0,
         "rag_verified": False,
     }
-    config = {"configurable": {"thread_id": req.conversation_id}}
+    config = {
+        "configurable": {"thread_id": req.conversation_id},
+        "metadata": {
+            "execution_mode": req.execution_mode,
+            "chat_mode": req.mode,
+            "conversation_id": req.conversation_id,
+        },
+        "tags": [req.mode, f"execution_mode:{req.execution_mode}"] if req.mode == "rag" else [req.mode],
+    }
     request_id = str(uuid.uuid4())
 
     async def event_generator():
@@ -250,6 +280,7 @@ async def stream_response(
             mode=req.mode,
             conversation_id=req.conversation_id,
             request_id=request_id,
+            execution_mode=req.execution_mode,
         ):
             yield frame
 
@@ -272,6 +303,7 @@ async def stream_chat_events(
     mode: str,
     conversation_id: str,
     request_id: str,
+    execution_mode: str = "normal",
 ):
     """
     Attempt-aware SSE event generator with explicit terminal guarantees.
@@ -280,12 +312,18 @@ async def stream_chat_events(
       request_started -> (stage / attempt_started / token / attempt_rejected /
       stage_complete)* -> sources (RAG) -> done | error | cancelled
     """
+    normalized_execution_mode = "think" if execution_mode == "think" else "normal"
     active_attempt_tokens = ""
     accepted_answer = ""
     accepted_sources: list = []
     candidate_sources: list = []
+    is_verified = False
     current_attempt = 0
     node_attempts: dict[str, int] = {}
+
+    def _iter_final_chunks(text: str, chunk_size: int = 32):
+        for i in range(0, len(text), chunk_size):
+            yield text[i : i + chunk_size]
 
     stage_messages = {
         "contextualize_query_node": "Contextualizing question from conversation...",
@@ -295,6 +333,7 @@ async def stream_chat_events(
         "grade_documents_node": "Grading document relevance...",
         "web_search_fallback_node": "Searching web for fallback context...",
         "rag_generate_node": "Drafting cited response...",
+        "citation_validation_node": "Validating citations...",
         "hallucination_check_node": "Validating groundedness & accuracy...",
         "answer_quality_node": "Evaluating response completeness...",
     }
@@ -304,12 +343,18 @@ async def stream_chat_events(
 
     yield _sse(
         "request_started",
-        {"request_id": request_id, "conversation_id": conversation_id, "mode": mode},
+        {
+            "request_id": request_id,
+            "conversation_id": conversation_id,
+            "mode": mode,
+            "execution_mode": normalized_execution_mode,
+        },
     )
 
     try:
         is_reason_mode = mode == "reason"
         is_rag_mode = mode == "rag"
+        is_think_rag = is_rag_mode and normalized_execution_mode == "think"
 
         async for event in workflow.astream_events(
             initial_state, config=config, version="v2"
@@ -343,10 +388,11 @@ async def stream_chat_events(
                 if node_name == "rag_generate_node":
                     current_attempt += 1
                     active_attempt_tokens = ""
-                    yield _sse(
-                        "attempt_started",
-                        {"request_id": request_id, "attempt": current_attempt},
-                    )
+                    if not is_think_rag:
+                        yield _sse(
+                            "attempt_started",
+                            {"request_id": request_id, "attempt": current_attempt},
+                        )
 
             if is_rag_mode and kind == "on_chain_end" and node_name in stage_messages and event_name == node_name:
                 yield _sse(
@@ -363,29 +409,37 @@ async def stream_chat_events(
                     if node_name == "rag_generate_node":
                         if not active_attempt_tokens and isinstance(output.get("llm_response"), str):
                             active_attempt_tokens = output["llm_response"]
+                    elif node_name == "citation_validation_node":
+                        if isinstance(output.get("llm_response"), str):
+                            accepted_answer = output["llm_response"]
+                        accepted_sources = output.get("rag_sources") or []
+                        candidate_sources = output.get("candidate_sources") or []
+                        is_verified = bool(output.get("rag_verified", False))
                     elif node_name == "hallucination_check_node" and output.get("hallucination_status") == "hallucinated":
-                        yield _sse(
-                            "attempt_rejected",
-                            {
-                                "request_id": request_id,
-                                "attempt": current_attempt,
-                                "reason": "groundedness_failed",
-                                "stage": node_name,
-                            },
-                        )
-                        active_attempt_tokens = ""
-                        accepted_answer = ""
-                    elif node_name == "answer_quality_node":
-                        if output.get("answer_quality") == "insufficient":
+                        if not is_think_rag:
                             yield _sse(
                                 "attempt_rejected",
                                 {
                                     "request_id": request_id,
                                     "attempt": current_attempt,
-                                    "reason": "quality_insufficient",
+                                    "reason": "groundedness_failed",
                                     "stage": node_name,
                                 },
                             )
+                        active_attempt_tokens = ""
+                        accepted_answer = ""
+                    elif node_name == "answer_quality_node":
+                        if output.get("answer_quality") == "insufficient":
+                            if not is_think_rag:
+                                yield _sse(
+                                    "attempt_rejected",
+                                    {
+                                        "request_id": request_id,
+                                        "attempt": current_attempt,
+                                        "reason": "quality_insufficient",
+                                        "stage": node_name,
+                                    },
+                                )
                             active_attempt_tokens = ""
                             accepted_answer = ""
                         else:
@@ -393,6 +447,7 @@ async def stream_chat_events(
                                 accepted_answer = output["llm_response"]
                             accepted_sources = output.get("rag_sources") or []
                             candidate_sources = output.get("candidate_sources") or []
+                            is_verified = bool(output.get("rag_verified", True))
 
             if kind == "on_chat_model_stream":
                 chunk = event.get("data", {}).get("chunk", None)
@@ -402,6 +457,13 @@ async def stream_chat_events(
                     if is_rag_mode and node_name != "rag_generate_node":
                         continue
 
+                    token = chunk.content
+                    active_attempt_tokens += token
+
+                    # Think Mode buffers all intermediate drafts until CRAG verification completes.
+                    if is_think_rag:
+                        continue
+
                     if current_attempt == 0:
                         current_attempt = 1
                         yield _sse(
@@ -409,8 +471,6 @@ async def stream_chat_events(
                             {"request_id": request_id, "attempt": current_attempt},
                         )
 
-                    token = chunk.content
-                    active_attempt_tokens += token
                     yield _sse(
                         "token",
                         {
@@ -425,13 +485,57 @@ async def stream_chat_events(
                 try:
                     state_snapshot = await asyncio.wait_for(workflow.aget_state(config), timeout=4.0)
                     values = getattr(state_snapshot, "values", {}) or {}
-                    accepted_answer = values.get("llm_response") or active_attempt_tokens
+                    if is_think_rag:
+                        if values.get("rag_verified") and isinstance(values.get("llm_response"), str):
+                            accepted_answer = values["llm_response"]
+                            is_verified = True
+                    else:
+                        accepted_answer = values.get("llm_response") or active_attempt_tokens
+                        is_verified = bool(values.get("rag_verified", False))
                     if not accepted_sources:
                         accepted_sources = values.get("rag_sources") or []
                     if not candidate_sources:
                         candidate_sources = values.get("candidate_sources") or []
                 except Exception as snap_err:
                     logger.warning("Could not read final graph state (%s): %s", request_id, snap_err)
+
+            if is_think_rag:
+                if not accepted_answer or not is_verified:
+                    logger.error(
+                        "Think Mode completed without a verified accepted answer (request_id=%s, verified=%s)",
+                        request_id,
+                        is_verified,
+                    )
+                    yield _sse(
+                        "error",
+                        {
+                            "request_id": request_id,
+                            "error": "Could not verify a reliable response. Please try again.",
+                        },
+                    )
+                    return
+
+                final_attempt = current_attempt or 1
+                yield _sse(
+                    "attempt_started",
+                    {"request_id": request_id, "attempt": final_attempt},
+                )
+                for chunk in _iter_final_chunks(accepted_answer):
+                    if is_conversation_deleted(conversation_id):
+                        yield _sse(
+                            "cancelled",
+                            {"request_id": request_id, "reason": "Conversation was deleted"},
+                        )
+                        return
+                    yield _sse(
+                        "token",
+                        {
+                            "request_id": request_id,
+                            "attempt": final_attempt,
+                            "token": chunk,
+                        },
+                    )
+                    await asyncio.sleep(0)
 
             yield _sse(
                 "sources",
@@ -443,14 +547,15 @@ async def stream_chat_events(
                 },
             )
 
-        final_response = accepted_answer or active_attempt_tokens
+        final_response = accepted_answer if is_think_rag else (accepted_answer or active_attempt_tokens)
         yield _sse(
             "done",
             {
                 "request_id": request_id,
                 "attempt": current_attempt or 1,
                 "full_response": final_response,
-                "verified": True,
+                "execution_mode": normalized_execution_mode,
+                "verified": is_verified if is_rag_mode else True,
             },
         )
     except asyncio.CancelledError:
@@ -776,12 +881,15 @@ async def create_upload_file(
             extract_run.end(outputs={
                 "document_count": len(docs),
                 "page_count": extract_stats["page_count"],
+                "page_doc_count": extract_stats.get("page_doc_count", len(docs)),
+                "table_doc_count": extract_stats.get("table_doc_count", 0),
                 "extracted_chars": extract_stats["extracted_chars"],
                 "nul_chars_removed": extract_stats["nul_chars_removed"],
                 "empty_documents_skipped": extract_stats["empty_docs_skipped"],
             })
 
-        # 2. Semantic chunking with cosine similarity boundaries
+        # 2. Semantic chunking with globally batched, length-sorted embeddings
+        chunk_stats: dict = {}
         try:
             async with trace(
                 "ingestion.semantic_chunking",
@@ -789,8 +897,14 @@ async def create_upload_file(
                 inputs={"document_count": len(docs)},
                 exceptions_to_handle=(Exception,),
             ) as chunk_run:
-                doc_chunks = await asyncio.to_thread(semantic_chunk, docs)
-                chunk_run.end(outputs={"chunk_count": len(doc_chunks)})
+                def _run_chunking():
+                    return semantic_chunk(docs, already_sanitized=True, stats_out=chunk_stats)
+
+                doc_chunks = await asyncio.to_thread(_run_chunking)
+                chunk_run.end(outputs={
+                    "chunk_count": len(doc_chunks),
+                    **chunk_stats,
+                })
         except Exception as chunk_exc:
             raise ChunkingError(
                 f"Failed to split '{safe_filename}' into semantic chunks.",
@@ -814,6 +928,7 @@ async def create_upload_file(
                 doc_title=safe_filename,
                 generate_summaries=False,
                 upload_id=upload_id,
+                already_sanitized=True,
             )
             enrichment_run.end(outputs={"enriched_chunk_count": len(doc_chunks)})
         if not doc_chunks:
@@ -827,7 +942,7 @@ async def create_upload_file(
                 detail="Conversation was deleted during upload",
             )
 
-        # 4. Final boundary validation, embedding validation & batched PGVector storage
+        # 4. Final boundary validation, length-sorted batch embedding & bulk PGVector storage
         async with trace(
             "ingestion.validate_and_index",
             run_type="chain",
@@ -838,6 +953,7 @@ async def create_upload_file(
                 collection_name=conv_id_str,
                 documents=doc_chunks,
                 upload_id=upload_id,
+                already_sanitized=True,
             )
             index_run.end(outputs=index_stats)
 

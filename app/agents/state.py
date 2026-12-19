@@ -21,6 +21,7 @@ class ChatState(TypedDict):
     reason_response_b: Optional[str]
 
     # Advanced RAG Pipeline fields (Phase 1, 2, 3)
+    execution_mode: Optional[str]
     original_query: Optional[str]
     contextualized_query: Optional[str]
     transformed_queries: Optional[list[str]]
@@ -34,6 +35,8 @@ class ChatState(TypedDict):
     web_search_results: Optional[str]
     hallucination_status: Optional[str]
     hallucination_retries: Optional[int]
+    hallucination_feedback: Optional[Dict[str, Any]]
+    previous_answer: Optional[str]
     answer_quality: Optional[str]
     answer_quality_retries: Optional[int]
     generation_attempt: Optional[int]

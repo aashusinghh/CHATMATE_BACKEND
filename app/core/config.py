@@ -43,6 +43,8 @@ class Settings(BaseSettings):
     HUGGINGFACEHUB_API_TOKEN: Optional[str] = None
     EMBEDDING_MODEL_NAME: str = "sentence-transformers/all-MiniLM-l6-v2"
     RERANKER_MODEL_NAME: str = "cross-encoder/ms-marco-MiniLM-L-6-v2"
+    EMBEDDING_BATCH_SIZE: int = 16
+    DB_INSERT_BATCH_SIZE: int = 500
 
     # CORS
     @property

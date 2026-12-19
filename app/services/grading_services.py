@@ -3,20 +3,86 @@ app/services/grading_services.py
 
 LLM-as-judge services for Corrective RAG:
 - Parallelized document relevance grading via asyncio.gather
-- Groundedness / hallucination checking
+- Structured groundedness / hallucination checking with corrective feedback
 Reuses centralized LLM instances from llm_services.
 """
 
 import asyncio
+import json
 import logging
-from typing import Tuple, List
-from langchain_core.prompts import ChatPromptTemplate
+import re
+from typing import Any, List, Literal, Tuple
+
 from langchain_core.documents import Document
+from langchain_core.prompts import ChatPromptTemplate
+from langchain_openai import ChatOpenAI
+from pydantic import BaseModel, Field, model_validator
+
 from app.services.llm_services import fast_llm_deterministic
 
 logger = logging.getLogger(__name__)
 
 _grading_llm = fast_llm_deterministic
+_DEFAULT_REGEN_INSTRUCTIONS = (
+    "Remove or correct any unsupported claims using only the provided source documents; "
+    "preserve accurate supported statements and explicitly state when evidence is missing."
+)
+
+
+class HallucinationIssue(BaseModel):
+    """Structured diagnostic for a single unsupported or contradictory claim."""
+
+    claim: str = Field(..., description="Specific unsupported or contradictory claim from the answer")
+    reason: str = Field(..., description="Concise explanation of why the claim is unsupported or contradictory")
+    relevant_evidence: str = Field(
+        default="",
+        description="Supporting excerpt or fact from the provided sources, or empty if none exists",
+    )
+    suggested_correction: str = Field(
+        ...,
+        description="Correction strictly supported by the sources, or instruction to remove/state limitation",
+    )
+
+    @model_validator(mode="after")
+    def _compact_fields(self) -> "HallucinationIssue":
+        self.claim = self.claim.strip()[:300]
+        self.reason = self.reason.strip()[:300]
+        self.relevant_evidence = self.relevant_evidence.strip()[:400]
+        self.suggested_correction = self.suggested_correction.strip()[:350]
+        return self
+
+
+class HallucinationFeedback(BaseModel):
+    """Structured groundedness verdict and regeneration guidance."""
+
+    verdict: Literal["grounded", "hallucinated"] = Field(
+        ...,
+        description="'grounded' if all claims are supported by sources; 'hallucinated' otherwise",
+    )
+    issues: List[HallucinationIssue] = Field(
+        default_factory=list,
+        description="Specific unsupported or contradictory claims (empty when grounded)",
+    )
+    insufficient_evidence: bool = Field(
+        default=False,
+        description="True if provided sources lack evidence needed to verify or answer part of the question",
+    )
+    regeneration_instructions: str = Field(
+        default="",
+        description="Concise instructions for regenerating a fully grounded answer",
+    )
+
+    @model_validator(mode="after")
+    def _normalize_verdict(self) -> "HallucinationFeedback":
+        if self.verdict == "grounded":
+            self.issues = []
+            self.regeneration_instructions = ""
+        else:
+            self.issues = self.issues[:5]
+            self.regeneration_instructions = (
+                self.regeneration_instructions.strip()[:500] or _DEFAULT_REGEN_INSTRUCTIONS
+            )
+        return self
 
 RELEVANCE_PROMPT = """You are a document relevance grader for a Retrieval-Augmented Generation (RAG) system.
 
@@ -35,15 +101,32 @@ Document Excerpt:
 
 Is this document relevant? (yes/no):"""
 
-HALLUCINATION_PROMPT = """You are a hallucination evaluation judge for a RAG system.
+HALLUCINATION_PROMPT = """You are a rigorous hallucination evaluation judge for a RAG system.
 
-Given the source document passages and a generated response, verify whether the response is fully grounded in and supported by the source documents.
+Given the user question, source document passages, and a generated answer, verify whether every factual claim in the answer is strictly grounded in and supported by the source documents.
 
 Rules:
-- Reply with ONLY 'grounded' or 'hallucinated'
-- 'grounded': Factual claims made in the answer are supported by the provided source documents (or the response truthfully acknowledges missing info)
-- 'hallucinated': The answer states facts, numbers, or conclusions contradictory to or completely unsupported by the source text
-- Do not provide commentary
+- Return ONLY a valid JSON object matching this exact schema (no markdown fences or extra prose):
+  {{
+    "verdict": "grounded" | "hallucinated",
+    "issues": [
+      {{
+        "claim": "<specific unsupported or contradictory claim from the answer>",
+        "reason": "<concise reason why it is unsupported or contradicts the sources>",
+        "relevant_evidence": "<brief supporting quote or fact from Source Documents, or empty string if none>",
+        "suggested_correction": "<correction strictly supported by Source Documents, or instruction to remove/state the limitation>"
+      }}
+    ],
+    "insufficient_evidence": true | false,
+    "regeneration_instructions": "<concise 1-2 sentence instructions for fixing the answer while preserving supported parts>"
+  }}
+- Use "grounded" when all factual claims are supported by Source Documents (or the answer truthfully states that information is missing). In that case, set "issues": [], "insufficient_evidence": false, and "regeneration_instructions": "".
+- Use "hallucinated" when any claim states facts, numbers, dates, citations, or conclusions unsupported by or contradictory to Source Documents.
+- NEVER introduce external knowledge or fabricate facts in "relevant_evidence" or "suggested_correction".
+- If Source Documents do not contain enough evidence for a claim, set "insufficient_evidence": true, leave "relevant_evidence": "", and in "suggested_correction" instruct to remove the unsupported claim and acknowledge that the provided documents lack that detail.
+- Keep all strings concise (at most 5 issues).
+
+User Question: {question}
 
 Source Documents:
 {documents}
@@ -51,7 +134,59 @@ Source Documents:
 Generated Answer:
 {answer}
 
-Verdict (grounded/hallucinated):"""
+JSON Evaluation:"""
+
+
+def _extract_json_dict(raw_text: str) -> dict[str, Any]:
+    cleaned = raw_text.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.IGNORECASE | re.DOTALL).strip()
+    try:
+        parsed = json.loads(cleaned)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+    match = re.search(r"\{.*\}", cleaned, re.DOTALL)
+    if match:
+        parsed = json.loads(match.group(0))
+        if isinstance(parsed, dict):
+            return parsed
+    raise ValueError("No valid JSON object found in hallucination check output")
+
+
+def _parse_hallucination_feedback(raw_output: Any) -> HallucinationFeedback:
+    if isinstance(raw_output, HallucinationFeedback):
+        return raw_output
+    if isinstance(raw_output, dict):
+        if "parsed" in raw_output or "raw" in raw_output:
+            parsed = raw_output.get("parsed")
+            if isinstance(parsed, HallucinationFeedback):
+                return parsed
+            raw_msg = raw_output.get("raw")
+            raw_output = getattr(raw_msg, "content", raw_msg)
+        else:
+            return HallucinationFeedback.model_validate(raw_output)
+
+    text = getattr(raw_output, "content", raw_output)
+    if not isinstance(text, str):
+        raise ValueError(f"Unsupported hallucination judge output type: {type(raw_output).__name__}")
+
+    try:
+        payload = _extract_json_dict(text)
+        return HallucinationFeedback.model_validate(payload)
+    except Exception as parse_err:
+        lowered = text.strip().lower()
+        if "hallucinated" in lowered and "grounded" not in lowered:
+            logger.warning("Structured hallucination parse fallback (%s); treating plain verdict as hallucinated.", parse_err)
+            return HallucinationFeedback(
+                verdict="hallucinated",
+                regeneration_instructions=_DEFAULT_REGEN_INSTRUCTIONS,
+            )
+        if "grounded" in lowered and "hallucinated" not in lowered:
+            logger.warning("Structured hallucination parse fallback (%s); treating plain verdict as grounded.", parse_err)
+            return HallucinationFeedback(verdict="grounded")
+        raise parse_err
 
 
 async def grade_document_relevance(
@@ -90,26 +225,34 @@ async def grade_document_relevance(
 async def check_hallucination(
     answer: str,
     source_documents: List[Document],
-) -> str:
+    question: str = "",
+) -> HallucinationFeedback:
     if not source_documents:
-        return "grounded"
+        return HallucinationFeedback(verdict="grounded")
 
     docs_text = "\n\n---\n\n".join(
-        [f"[Chunk {i+1}]: {doc.page_content}" for i, doc in enumerate(source_documents)]
+        [f"[Source {i+1}]: {doc.page_content}" for i, doc in enumerate(source_documents)]
     )
 
     prompt = ChatPromptTemplate.from_template(HALLUCINATION_PROMPT)
-    chain = prompt | _grading_llm
+    judge_runnable = (
+        _grading_llm.with_structured_output(
+            HallucinationFeedback,
+            method="json_mode",
+            include_raw=True,
+        )
+        if isinstance(_grading_llm, ChatOpenAI)
+        else _grading_llm
+    )
+    chain = prompt | judge_runnable
 
     try:
         result = await chain.ainvoke({
+            "question": question or "N/A",
             "documents": docs_text,
             "answer": answer,
         })
-        verdict = result.content.strip().lower()
-        if "hallucinated" in verdict:
-            return "hallucinated"
-        return "grounded"
+        return _parse_hallucination_feedback(result)
     except Exception as e:
         logger.warning("Hallucination check failed, defaulting to grounded: %s", e)
-        return "grounded"
+        return HallucinationFeedback(verdict="grounded")
